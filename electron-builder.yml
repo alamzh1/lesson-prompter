@@ -1,0 +1,74 @@
+appId: app.lessonprompter.desktop
+productName: Lesson Prompter
+directories:
+  output: dist
+  buildResources: build
+files:
+  - out/**
+  - package.json
+  # Движок детектора речи: только свои ОС. Иначе установщик вырастает на сотни мегабайт.
+  - '!node_modules/onnxruntime-node/bin/napi-v*/linux/**'
+  # Движок речи: только нужная система и архитектура, правила ниже в mac и win.
+  - '!node_modules/sherpa-onnx-linux-*/**'
+  - '!node_modules/sherpa-onnx-win-ia32/**'
+# Интерфейс только на русском и английском: остальные языки Chromium лежали бы мёртвым грузом.
+electronLanguages: [en, ru]
+asar: true
+# Предохранители Electron: без них упакованное приложение можно запустить как обычный Node (RunAsNode),
+# подсунуть ему NODE_OPTIONS или открыть отладчик; код нельзя подменить вне app.asar.
+# grantFileProtocolExtraPrivileges остаётся по умолчанию: интерфейс грузится из file://.
+electronFuses:
+  runAsNode: false
+  enableNodeOptionsEnvironmentVariable: false
+  enableNodeCliInspectArguments: false
+  enableEmbeddedAsarIntegrityValidation: true
+  onlyLoadAppFromAsar: true
+# .node и .dylib нельзя загрузить из архива asar.
+asarUnpack:
+  - node_modules/onnxruntime-node/bin/**
+  - node_modules/sherpa-onnx-*/**
+extraResources:
+  - from: resources/vad
+    to: vad
+mac:
+  category: public.app-category.education
+  # «-» — подпись без сертификата (ad-hoc). Без неё на Apple Silicon изменённое приложение не запускается.
+  identity: '-'
+  hardenedRuntime: false
+  notarize: false
+  minimumSystemVersion: '13.0'
+  extendInfo:
+    LSUIElement: true
+    NSMicrophoneUsageDescription: Микрофон нужен, чтобы распознавать вашу речь на уроке. Звук не сохраняется на диск.
+  files:
+    # Список только из исключений electron-builder дополняет шаблоном «всё»: в app.asar уехал бы весь проект, вместе с .env и исходниками.
+    - out/**
+    - package.json
+    - '!node_modules/onnxruntime-node/bin/napi-v*/win32/**'
+    - '!node_modules/onnxruntime-node/bin/napi-v*/darwin/!(${arch})/**'
+    - '!node_modules/sherpa-onnx-win-*/**'
+    # Исключение сильнее включения, поэтому «всё, кроме своей архитектуры» записано одним шаблоном.
+    - '!node_modules/sherpa-onnx-darwin-!(${arch})/**'
+  extraResources:
+    - from: native/build/system-audio.node
+      to: native/system-audio.node
+dmg:
+  sign: false
+  artifactName: ${productName}-${version}-${arch}.${ext}
+win:
+  files:
+    - out/**
+    - package.json
+    - '!node_modules/onnxruntime-node/bin/napi-v*/darwin/**'
+    - '!node_modules/onnxruntime-node/bin/napi-v*/win32/!(${arch})/**'
+    - '!node_modules/sherpa-onnx-darwin-*/**'
+    - '!node_modules/sherpa-onnx-win-!(${arch})/**'
+  target:
+    - target: nsis
+      arch: [x64, arm64]
+  artifactName: ${productName}-${version}-${arch}-setup.${ext}
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  perMachine: false
+publish: null

@@ -1,0 +1,12 @@
+.env
+.env.*
+!.env.example
+node_modules/
+__pycache__/
+.DS_Store
+.autopilot/serve.*
+out/
+dist/
+native/build/
+test-results/
+playwright-report/
