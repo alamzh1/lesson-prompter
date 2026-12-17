@@ -1,9 +1,8 @@
 import { create } from 'zustand';
-import { SCREEN_DEFAULT_QUESTION } from '../shared/llm';
 import type { AudioLevel, AudioSource, AudioState } from '../shared/audio';
 import type { SessionState } from '../shared/session';
 import type { SttEvent, SttState } from '../shared/stt';
-import type { AppTab, CheckResult, HintChunk, InterviewChunk, InterviewGenerateResult, InterviewState, HintDone, HintFailure, HintRecord, HintScreen, NotesState, PublicSettings, WindowState } from '../shared/ipc';
+import type { AppTab, CheckResult, InterviewChunk, InterviewGenerateResult, InterviewState, NotesState, PublicSettings, WindowState } from '../shared/ipc';
 import { applyAppearance } from './appearance';
 import { applyInterviewChunk, mergeInterviewState } from './interview-view';
 import { strings } from './strings';
@@ -21,9 +20,6 @@ interface AppStore {
   check: CheckResult | null;
   toast: string | null;
   settings: PublicSettings | null;
-  hints: HintRecord[];
-  /** Какой ответ показан. null — самый новый. */
-  viewing: number | null;
   draft: string;
   sheet: Sheet;
   tab: AppTab;
@@ -37,7 +33,7 @@ interface AppStore {
   session: SessionState;
   /** Мастер открыт руками (из настроек) поверх уже пройденного или пропущенного. */
   wizardOpen: boolean;
-  /** Зеркало состояния режима собеседования; null — main ещё не ответил. */
+  /** Зеркало состояния ответа сеанса; null — main ещё не ответил. */
   interview: InterviewState | null;
   /** Почему main не принял последний запрос ответа; сбрасывается новым запросом или состоянием. */
   interviewRefused: Extract<InterviewGenerateResult, { refused: string }>['refused'] | null;
@@ -61,24 +57,13 @@ interface AppStore {
   setSettings(settings: PublicSettings): void;
   setDraft(draft: string): void;
   setSheet(sheet: Sheet): void;
-  startHint(hint: HintRecord): void;
-  applyHintScreen(screen: HintScreen): void;
-  appendChunk(chunk: HintChunk): void;
-  finishHint(done: HintDone): void;
-  failHint(failure: HintFailure): void;
-  clearHints(): void;
-  page(delta: number): void;
 }
-
-const patchHint = (hints: HintRecord[], hintId: string, patch: (hint: HintRecord) => HintRecord) => hints.map((h) => (h.hintId === hintId ? patch(h) : h));
 
 export const useAppStore = create<AppStore>((set, get) => ({
   windowState: { opacity: 100, clickThrough: false, hotkeyFailures: [], checkFill: false },
   check: null,
   toast: null,
   settings: null,
-  hints: [],
-  viewing: null,
   draft: '',
   sheet: null,
   tab: 'hints',
@@ -88,7 +73,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   audioLevels: { teacher: 0, student: 0 },
   stt: null,
   transcript: [],
-  session: { active: false, compact: false, answerOpen: false, autoHintLimitReached: false },
+  session: { active: false, compact: false, answerOpen: false },
   wizardOpen: false,
   interview: null,
   interviewRefused: null,
@@ -135,34 +120,6 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
   setDraft: (draft) => set({ draft }),
   setSheet: (sheet) => set({ sheet }),
-  // Как и в main: неудачная попытка без текста заменяется новой, а не копится в листании.
-  // Ответ нужно видеть, даже если вопрос задан с вкладки конспекта.
-  // Автоподсказка преподавателя не прерывает: вкладка, телесуфлёр и читаемый ответ остаются как есть.
-  startHint: (hint) => {
-    const auto = hint.origin === 'auto';
-    if (!auto) get().setTab('hints');
-    const before = get().hints.filter((h) => !(h.status === 'error' && h.text === ''));
-    const reading = auto && before.length > 0 ? (get().viewing ?? before.length - 1) : null;
-    set({ hints: [...before, hint], viewing: reading });
-  },
-  applyHintScreen: ({ hintId, ...result }) => set({ hints: patchHint(get().hints, hintId, (h) => ({ ...h, ...result })) }),
-  appendChunk: ({ hintId, text }) => set({ hints: patchHint(get().hints, hintId, (h) => ({ ...h, text: h.text + text, status: 'streaming' })) }),
-  finishHint: ({ hintId, cancelled, truncated }) => set({ hints: patchHint(get().hints, hintId, (h) => ({ ...h, status: cancelled ? 'cancelled' : 'done', truncated })) }),
-  failHint: ({ hintId, error }) => {
-    const hint = get().hints.find((h) => h.hintId === hintId);
-    // Вопрос не должен пропасть вместе с ответом: возвращаем его в поле, если там не начали новый.
-    // Только свой вопрос: чужой, из расшифровки, в поле не подставляем.
-    const restore = hint && !hint.origin && !get().draft.trim() && hint.text === '' && hint.question !== SCREEN_DEFAULT_QUESTION;
-    set({ hints: patchHint(get().hints, hintId, (h) => ({ ...h, status: 'error', error })), ...(restore ? { draft: hint.question } : {}) });
-  },
-  clearHints: () => set({ hints: [], viewing: null }),
-  page: (delta) => {
-    const { hints, viewing } = get();
-    if (hints.length === 0) return;
-    const current = viewing ?? hints.length - 1;
-    const next = Math.max(0, Math.min(hints.length - 1, current + delta));
-    set({ viewing: next === hints.length - 1 ? null : next });
-  },
 }));
 
 /** Уровни двух источников приходят вразнобой: без сборки окно перерисовывалось бы вдвое чаще, а глаз этого не видит. */
@@ -183,11 +140,6 @@ export function connectStore(): () => void {
   const offs = [
     window.api.onWindowState(store.setWindowState),
     window.api.onCheckResult(store.setCheck),
-    window.api.onHintStarted(store.startHint),
-    window.api.onHintScreen(store.applyHintScreen),
-    window.api.onHintChunk(store.appendChunk),
-    window.api.onHintDone(store.finishHint),
-    window.api.onHintError(store.failHint),
     window.api.onNotesState(store.applyNotes),
     window.api.onAudioState(store.setAudio),
     window.api.onAudioLevel(onLevel),
@@ -199,10 +151,7 @@ export function connectStore(): () => void {
     window.api.onSttFinal((event) => store.addTranscript(event, true)),
     window.api.onSessionState(store.setSession),
     window.api.onWizardOpen(() => useAppStore.getState().setWizardOpen(true)),
-    window.api.onHistoryCleared(() => {
-      store.clearHints();
-      store.clearTranscript();
-    }),
+    window.api.onHistoryCleared(() => store.clearTranscript()),
   ];
   void window.api.sessionState().then(store.setSession);
   void window.api.interviewGetState().then((state) => {
@@ -226,10 +175,6 @@ export function connectStore(): () => void {
   });
   void window.api.notesState().then((notes) => {
     if (useAppStore.getState().notes === null) store.applyNotes(notes);
-  });
-  // После перезапуска интерфейса ответы живут в main: возвращаем их на экран.
-  void window.api.hintHistory().then((hints) => {
-    if (useAppStore.getState().hints.length === 0 && hints.length > 0) useAppStore.setState({ hints });
   });
   return () => {
     if (levelTimer) clearTimeout(levelTimer);

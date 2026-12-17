@@ -91,7 +91,7 @@ test('два источника: два соединения, параметры
       await expect(lines(page)).toHaveCount(2);
       await expect(page.locator('[data-testid=transcript-line][data-speaker=teacher]')).toHaveCount(1);
       await expect(page.locator('[data-testid=transcript-line][data-speaker=student]')).toHaveCount(1);
-      for (const text of await lines(page).allTextContents()) expect(text).toMatch(/^\d\d:\d\d:\d\d (Преподаватель|Ученик): (первая|вторая) реплика$/);
+      for (const text of await lines(page).allTextContents()) expect(text).toMatch(/^\d\d:\d\d:\d\d (Я|Собеседник): (первая|вторая) реплика( Ответить на это)?$/);
     },
     { system: true },
   );
@@ -116,7 +116,7 @@ test('метка говорящего по источнику; partial смен�
 
     const partialSent = Date.now();
     conn.results('раз два');
-    await expect(page.locator('[data-testid=transcript-line][data-final=false]')).toContainText('Преподаватель: раз два');
+    await expect(page.locator('[data-testid=transcript-line][data-final=false]')).toContainText('Я: раз два');
     const finalSent = Date.now();
     conn.results('Раз, два.', { isFinal: true, speechFinal: true });
     await expect(page.locator('[data-testid=transcript-line][data-final=true]')).toContainText('Раз, два.');
@@ -214,8 +214,9 @@ test('401, 402, 429: понятное сообщение, приложение �
           await page.locator('[data-testid=question]').fill(`вопрос ${status}`);
           await page.locator('[data-testid=ask]').click();
           hints++;
-          await expect.poll(() => seam(app, (s) => s.hintHistory().at(-1)?.status)).toBe('done');
-          expect((await seam(app, (s) => s.hintHistory())).length).toBe(hints);
+          await expect.poll(() => seam(app, (s) => s.interviewState().answer?.status)).toBe('done');
+          expect(await seam(app, (s) => s.interviewState().answer?.question)).toBe(`вопрос ${status}`);
+          expect(hints).toBeGreaterThan(0);
           await page.evaluate(() => window.api.audioToggle(false));
         }
       },
@@ -348,8 +349,8 @@ test('напоминание о речи показывается и тем, к�
   try {
     const welcome = launched.page.locator('[data-testid=welcome]');
     await expect(welcome).toContainText('Deepgram');
-    await expect(welcome).toContainText('речь ученика');
-    await expect(welcome).toContainText('предупредить учеников');
+    await expect(welcome).toContainText('речь собеседника');
+    await expect(welcome).toContainText('предупредить собеседников');
     await expect(welcome).toContainText('родителей');
     await launched.page.locator('[data-testid=welcome-ok]').click();
     await expect(welcome).toHaveCount(0);

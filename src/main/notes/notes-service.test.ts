@@ -488,3 +488,61 @@ describe('выдержка', () => {
     expect(service.excerpt()).toBe('');
   });
 });
+
+describe('вставленный текст — новый конспект в папке данных', () => {
+  it('создаёт пустой .md с заданным именем, открывает в режиме правки и кладёт в недавние', () => {
+    const notesDir = join(dir, 'notes');
+    const result = service.create(notesDir, 'Конспект 15.12 10-30');
+    expect(result.ok).toBe(true);
+    const path = join(notesDir, 'Конспект 15.12 10-30.md');
+    expect(readFileSync(path, 'utf8')).toBe('');
+    expect(service.state()).toMatchObject({ path, name: 'Конспект 15.12 10-30.md', kind: 'markdown', text: '', editing: true, dirty: false });
+    expect(stored.recentNotes[0]).toBe(path);
+  });
+
+  it('набранное сохраняется само в этот файл и идёт в выдержку для ответа', async () => {
+    service.create(join(dir, 'notes'), 'Конспект');
+    service.edit('Я веду уроки химии');
+    await vi.waitFor(() => expect(readFileSync(join(dir, 'notes', 'Конспект.md'), 'utf8')).toBe('Я веду уроки химии'));
+    expect(service.excerpt()).toContain('Я веду уроки химии');
+  });
+
+  it('имя занято — суффикс (2), чужой файл цел', () => {
+    const notesDir = join(dir, 'notes');
+    service.create(notesDir, 'Конспект');
+    service.edit('первый');
+    service.flush();
+    service.create(notesDir, 'Конспект');
+    expect(service.state().name).toBe('Конспект (2).md');
+    expect(readFileSync(join(notesDir, 'Конспект.md'), 'utf8')).toBe('первый');
+  });
+
+  it('текст больше 1 МБ не записывается: ошибка too-large, текст в редакторе остаётся', async () => {
+    service.create(join(dir, 'notes'), 'Конспект');
+    const big = 'я'.repeat(600 * 1024);
+    service.edit(big);
+    await vi.waitFor(() => expect(service.state().saveError).toBe('too-large'));
+    expect(service.state()).toMatchObject({ text: big, dirty: true });
+    expect(readFileSync(join(dir, 'notes', 'Конспект.md'), 'utf8')).toBe('');
+  });
+
+  it('текущий конспект с правками, которые не записать, не бросается: создание отказывает', () => {
+    const path = file('a.md', 'старое');
+    service.open(path);
+    service.edit('x'.repeat(1024 * 1024 + 1));
+    expect(service.create(join(dir, 'notes'), 'Конспект')).toEqual({ ok: false, error: 'current-unsaved' });
+    expect(existsSync(join(dir, 'notes', 'Конспект.md'))).toBe(false);
+  });
+});
+
+describe('в недавние без открытия', () => {
+  it('remember кладёт файл первым в недавние, открытый конспект не меняется', () => {
+    const open = file('a.md');
+    const other = file('b.md');
+    service.open(open);
+    service.remember(other);
+    expect(stored.recentNotes).toEqual([other, open]);
+    expect(service.state().path).toBe(open);
+    expect(stored.lastNotePath).toBe(open);
+  });
+});

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { InterviewGenerateRequest, InterviewGenerateResult, InterviewUtterance } from '../shared/ipc';
+import type { InterviewGenerateRequest, InterviewGenerateResult } from '../shared/ipc';
 import { hk } from './hotkey-labels';
 import { lengthControls, phaseText, refusedText, shownReply, timingRows } from './interview-view';
 import { useAppStore } from './store';
@@ -7,22 +7,39 @@ import { hintErrorText, strings } from './strings';
 import { Tooltip } from './Tooltip';
 
 const COPIED_MS = 2000;
-const HISTORY_SHOWN = 6;
+// Ошибки, которые чинятся в настройках: ключ и модель.
+const SETTINGS_ERRORS = new Set(['no-key', 'bad-key', 'bad-request', 'signed-out', 'not-eligible']);
 
-/** Запрос ответа собеседования. Отказ main остаётся в хранилище и показывается словами; true — запрос принят. */
+/** «Лимиты»: страница лимитов подписки в браузере. Адрес держит main. */
+function UsageLink() {
+  return (
+    <>
+      {' '}
+      <button className="button-link" data-testid="error-usage" onClick={() => void window.api.chatgptOpenUsage()}>
+        {strings.errors.usageLink}
+      </button>
+    </>
+  );
+}
+
+/** Запрос ответа. Отказ main остаётся в хранилище и показывается словами; true — запрос принят. */
 export async function requestInterview(request: InterviewGenerateRequest): Promise<boolean> {
   const result: InterviewGenerateResult = await window.api.interviewGenerate(request);
-  useAppStore.getState().setInterviewRefused('refused' in result ? result.refused : null);
+  const store = useAppStore.getState();
+  store.setInterviewRefused('refused' in result ? result.refused : null);
+  // Ответ нужно видеть, даже если его попросили с вкладки конспекта.
+  if (!('refused' in result)) store.setTab('hints');
   return !('refused' in result);
 }
 
-function InterviewToggle({ field, testId, label, tip }: { field: 'autoAnswer' | 'withScreen'; testId: string; label: string; tip: string }) {
+/** «Снимок к ответу»: по умолчанию выключен, снимок только к ответу по нажатию (G04). */
+export function ScreenToggle({ testId, label, tip }: { testId: string; label: string; tip: string }) {
   const settings = useAppStore((s) => s.settings);
   const setSettings = useAppStore((s) => s.setSettings);
-  const on = settings?.interview[field] === true;
+  const on = settings?.withScreen === true;
   const toggle = (value: boolean) => {
-    if (settings) setSettings({ ...settings, interview: { ...settings.interview, [field]: value } });
-    void window.api.setSettings({ interview: { [field]: value } }).then(setSettings);
+    if (settings) setSettings({ ...settings, withScreen: value });
+    void window.api.setSettings({ withScreen: value }).then(setSettings);
   };
   return (
     <Tooltip text={tip}>
@@ -34,38 +51,13 @@ function InterviewToggle({ field, testId, label, tip }: { field: 'autoAnswer' | 
   );
 }
 
-function History({ items }: { items: InterviewUtterance[] }) {
-  const t = strings.interview.history;
-  const recent = items.slice(-HISTORY_SHOWN).reverse();
-  return (
-    <section className="interview-history" data-testid="interview-history" aria-label={t.title}>
-      <h3>{t.title}</h3>
-      {recent.length === 0 && <p className="muted">{t.empty}</p>}
-      {recent.map((item) => (
-        <div className="interview-utterance" key={item.id} data-testid="interview-utterance" data-role={item.role}>
-          <p>
-            <span className="badge">{t.roles[item.role]}</span>
-            {item.text}
-          </p>
-          <div className="row">
-            <button className="button-quiet" data-testid="interview-swap-role" onClick={() => void window.api.interviewSetRole(item.id, item.role === 'interviewer' ? 'candidate' : 'interviewer')}>
-              {t.swapRole}
-            </button>
-            <button className="button-quiet" data-testid="interview-answer-this" onClick={() => void requestInterview({ question: item.text })}>
-              {t.answerThis}
-            </button>
-          </div>
-        </div>
-      ))}
-    </section>
-  );
-}
-
-/** Панель режима «Собеседование»: вопрос, крупная реплика, пометки, кнопки, задержки, последние реплики. */
+/** Панель ответа: вопрос, крупная фраза, опоры мельче, пометки, кнопки, задержки. Реплики — в ленте рядом. */
 export function InterviewPanel({ onGenerate }: { onGenerate(): void }) {
   const t = strings.interview;
   const state = useAppStore((s) => s.interview);
   const refused = useAppStore((s) => s.interviewRefused);
+  const source = useAppStore((s) => s.settings?.answer.source);
+  const chatgptExpired = useAppStore((s) => s.settings?.chatgpt.state === 'expired');
   const [copied, setCopied] = useState(false);
   // «Показать всё равно» — для одного ответа: следующий комментарий снова скрыт.
   const [revealedId, setRevealedId] = useState<string | null>(null);
@@ -96,8 +88,7 @@ export function InterviewPanel({ onGenerate }: { onGenerate(): void }) {
         <span className={`interview-phase interview-phase-${phase}`} data-testid="interview-phase" data-phase={phase} role="status">
           {phaseText(phase)}
         </span>
-        <InterviewToggle field="autoAnswer" testId="interview-auto" label={t.auto} tip={t.tips.auto} />
-        <InterviewToggle field="withScreen" testId="interview-screen" label={t.screen} tip={t.tips.screen} />
+        <ScreenToggle testId="interview-screen" label={t.screen} tip={t.tips.screen} />
       </div>
 
       <section aria-label={t.questionLabel}>
@@ -118,6 +109,18 @@ export function InterviewPanel({ onGenerate }: { onGenerate(): void }) {
             {reply.text || (reply.metaHidden ? t.metaHidden : reply.writing ? phaseText('generating') : t.replyEmpty)}
           </p>
         )}
+        {reply.supports.length > 0 && !reply.metaHidden && (
+          <section className="interview-supports" data-testid="interview-supports" aria-label={t.supportsLabel}>
+            <h4 className="interview-label">{t.supportsLabel}</h4>
+            <ul>
+              {reply.supports.map((item, index) => (
+                <li key={index} data-testid="interview-support">
+                  {item}
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
         {reply.metaHidden && answer && (
           <button className="button-quiet" data-testid="interview-meta-show" onClick={() => setRevealedId(answer.answerId)}>
             {t.metaShow}
@@ -131,11 +134,6 @@ export function InterviewPanel({ onGenerate }: { onGenerate(): void }) {
         {answer?.meta && !reply.metaHidden && (
           <p className="mark" data-testid="interview-meta-warning">
             {t.metaMark}
-          </p>
-        )}
-        {answer?.missingCompany && (
-          <p className="mark" data-testid="interview-company-warning">
-            {t.companyMark(answer.missingCompany)}
           </p>
         )}
         {answer && answer.unsupportedNumbers.length > 0 && (
@@ -154,19 +152,37 @@ export function InterviewPanel({ onGenerate }: { onGenerate(): void }) {
           </p>
         )}
         {answer?.withScreen && <p className="answer-context">{t.screenMark}</p>}
+        {answer?.screenSkipped && (
+          <p className="mark" data-testid="interview-screen-skipped">
+            {t.screenSkipped[answer.screenSkipped]}
+          </p>
+        )}
         {answer?.status === 'error' && answer.error && (
           <p className="warning" data-testid="interview-error" role="alert">
-            {hintErrorText({ code: answer.error })}
+            {hintErrorText({ code: answer.error }, source)}
+            {answer.error === 'usage-limit' && <UsageLink />}
+            {SETTINGS_ERRORS.has(answer.error) && (
+              <>
+                {' '}
+                <button className="button-link" data-testid="error-settings" onClick={() => void window.api.openSettings()}>
+                  {strings.buttons.settings}
+                </button>
+              </>
+            )}
           </p>
         )}
         {refused && (
           <p className="warning" data-testid="interview-refused" role="alert">
-            {refusedText(refused)}
-          </p>
-        )}
-        {state?.autoLimitReached && (
-          <p className="mark" data-testid="interview-auto-limit">
-            {t.autoLimit}
+            {/* Вход был, но истёк: не «войдите», а «войдите снова» (R12.4). */}
+            {refused === 'signed-out' && chatgptExpired ? strings.errors.signedOut : refusedText(refused)}
+            {(refused === 'no-key' || refused === 'signed-out') && (
+              <>
+                {' '}
+                <button className="button-link" data-testid="error-settings" onClick={() => void window.api.openSettings()}>
+                  {strings.buttons.settings}
+                </button>
+              </>
+            )}
           </p>
         )}
       </section>
@@ -219,8 +235,6 @@ export function InterviewPanel({ onGenerate }: { onGenerate(): void }) {
           ))}
         </p>
       )}
-
-      <History items={state?.history ?? []} />
     </div>
   );
 }

@@ -11,11 +11,7 @@ let page: Page;
 let data: string;
 
 const id = (name: string) => page.locator(`[data-testid=${name}]`);
-const profiles = [
-  { id: 'default', name: 'Общий', prompt: 'p', length: 'normal', format: 'auto' },
-  { id: 'p1', name: 'Химия', prompt: 'q', length: 'short', format: 'auto', vocabulary: ['моль', 'валентность'] },
-];
-const good = { welcomeVersion: WELCOME_VERSION, wizardStatus: 'skipped', schemaVersion: SETTINGS_SCHEMA_VERSION, profiles, activeProfileId: 'p1', sttProvider: 'gigaam', systemAudio: false };
+const good = { welcomeVersion: WELCOME_VERSION, wizardStatus: 'skipped', schemaVersion: SETTINGS_SCHEMA_VERSION, answerInstructions: 'Формулы словами', vocabulary: ['моль', 'валентность'], sttProvider: 'gigaam', systemAudio: false };
 
 async function start(): Promise<void> {
   ({ app, page } = await launch(data));
@@ -28,19 +24,19 @@ test.afterEach(async () => {
   removeDataDir(data);
 });
 
-test('битый файл и исправный резерв: профили и словарь на месте, битый файл сохранён, сообщение один раз', async () => {
+test('битый файл и исправный резерв: «Как отвечать» и словарь на месте, битый файл сохранён, сообщение один раз', async () => {
   data = freshDataDir();
-  writeFileSync(join(data, 'config.json'), '{"profiles": [');
+  writeFileSync(join(data, 'config.json'), '{"vocabulary": [');
   writeFileSync(join(data, 'config.backup.json'), JSON.stringify(good));
   await start();
   const settings = await page.evaluate(() => window.api.getSettings());
-  expect(settings.profiles.map((p) => p.name)).toEqual(['Общий', 'Химия']);
+  expect(settings.answerInstructions).toBe('Формулы словами');
   expect(settings.vocabulary).toBe('моль\nвалентность');
   expect(settings.sttProvider).toBe('gigaam');
   await expect(id('startup-notice')).toHaveAttribute('data-notice', 'settings-restored');
   const corrupt = readdirSync(data).filter((name) => /^config\.corrupt-.+\.json$/.test(name));
   expect(corrupt).toHaveLength(1);
-  expect(readFileSync(join(data, corrupt[0] as string), 'utf8')).toBe('{"profiles": [');
+  expect(readFileSync(join(data, corrupt[0] as string), 'utf8')).toBe('{"vocabulary": [');
   // Второй раз сообщение не отдаётся.
   expect(await page.evaluate(() => window.api.takeStartupNotice())).toBeNull();
   await id('startup-notice-close').click();
@@ -65,7 +61,7 @@ test('битые оба: сброс, оба файла сохранены с м�
 test('файл будущей версии с неверным типом: тип починен, неизвестные ключи остались; сообщения нет', async () => {
   data = freshDataDir({ ...good, schemaVersion: SETTINGS_SCHEMA_VERSION + 5, opacity: 'много', futureFeature: { nested: [1, 2] } });
   await start();
-  expect((await page.evaluate(() => window.api.getSettings())).profiles).toHaveLength(2);
+  expect((await page.evaluate(() => window.api.getSettings())).vocabulary).toBe('моль\nвалентность');
   await page.evaluate(() => window.api.setSettings({ fontSize: 20 }));
   const saved = JSON.parse(readFileSync(join(data, 'config.json'), 'utf8')) as Record<string, unknown>;
   expect(saved.futureFeature).toEqual({ nested: [1, 2] });

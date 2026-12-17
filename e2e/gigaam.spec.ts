@@ -134,7 +134,7 @@ test.describe('без модели: честный отказ, в облако �
         expect(current.fontSize).toBe(18);
         const file = JSON.parse(readFileSync(join(data, 'config.json'), 'utf8')) as Record<string, unknown>;
         expect(file.sttProvider).toBe('deepgram');
-        expect(file.schemaVersion).toBe(3);
+        expect(file.schemaVersion).toBe(4);
       },
       {
         config: { schemaVersion: 2, model: 'claude-sonnet-5-5', fontSize: 18 },

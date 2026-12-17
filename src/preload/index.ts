@@ -4,15 +4,11 @@ import type { SessionState } from '../shared/session';
 import type { SttEvent, SttState } from '../shared/stt';
 import type { GigaamInstallResult, GigaamProgress } from '../shared/gigaam';
 import type { WhisperProgress } from '../shared/whisper';
+import type { ChatgptAuthView } from '../shared/answer-source';
 import {
   IpcChannel,
   type Api,
   type CheckResult,
-  type HintChunk,
-  type HintDone,
-  type HintFailure,
-  type HintRecord,
-  type HintScreen,
   type HotkeyAction,
   type InterviewChunk,
   type InterviewState,
@@ -36,15 +32,6 @@ const api: Api = {
   onWindowState: (cb) => subscribe<WindowState>(IpcChannel.windowState, cb),
   onCheckResult: (cb) => subscribe<CheckResult>(IpcChannel.checkResult, cb),
 
-  hintRequest: (request) => ipcRenderer.invoke(IpcChannel.hintRequest, request),
-  hintCancel: (hintId) => ipcRenderer.invoke(IpcChannel.hintCancel, hintId),
-  hintEndSession: () => ipcRenderer.invoke(IpcChannel.hintEndSession),
-  hintHistory: () => ipcRenderer.invoke(IpcChannel.hintHistory),
-  onHintStarted: (cb) => subscribe<HintRecord>(IpcChannel.hintStarted, cb),
-  onHintScreen: (cb) => subscribe<HintScreen>(IpcChannel.hintScreen, cb),
-  onHintChunk: (cb) => subscribe<HintChunk>(IpcChannel.hintChunk, cb),
-  onHintDone: (cb) => subscribe<HintDone>(IpcChannel.hintDone, cb),
-  onHintError: (cb) => subscribe<HintFailure>(IpcChannel.hintError, cb),
   onHotkey: (cb) => subscribe<HotkeyAction>(IpcChannel.hotkey, cb),
 
   focusInput: () => ipcRenderer.invoke(IpcChannel.focusInput),
@@ -56,10 +43,20 @@ const api: Api = {
   onSettings: (cb) => subscribe<PublicSettings>(IpcChannel.settingsChanged, cb),
   saveApiKey: (key) => ipcRenderer.invoke(IpcChannel.saveApiKey, key),
   deleteApiKey: () => ipcRenderer.invoke(IpcChannel.deleteApiKey),
+  saveOpenAiKey: (key) => ipcRenderer.invoke(IpcChannel.saveOpenAiKey, key),
+  deleteOpenAiKey: () => ipcRenderer.invoke(IpcChannel.deleteOpenAiKey),
+  openaiModels: () => ipcRenderer.invoke(IpcChannel.openaiModels),
+  chatgptSignIn: () => ipcRenderer.invoke(IpcChannel.chatgptSignIn),
+  chatgptCancelSignIn: () => ipcRenderer.invoke(IpcChannel.chatgptCancelSignIn),
+  chatgptSignOut: () => ipcRenderer.invoke(IpcChannel.chatgptSignOut),
+  chatgptModels: () => ipcRenderer.invoke(IpcChannel.chatgptModels),
+  chatgptOpenUsage: () => ipcRenderer.invoke(IpcChannel.chatgptOpenUsage),
+  onChatgptAuth: (cb) => subscribe<ChatgptAuthView>(IpcChannel.chatgptAuth, cb),
 
   notesState: () => ipcRenderer.invoke(IpcChannel.notesState),
   notesPickFile: () => ipcRenderer.invoke(IpcChannel.notesPickFile),
   notesOpenRecent: (path) => ipcRenderer.invoke(IpcChannel.notesOpenRecent, path),
+  notesNewText: () => ipcRenderer.invoke(IpcChannel.notesNewText),
   notesRecent: () => ipcRenderer.invoke(IpcChannel.notesRecent),
   notesEdit: (text) => ipcRenderer.invoke(IpcChannel.notesEdit, text),
   notesSetEditing: (editing) => ipcRenderer.invoke(IpcChannel.notesSetEditing, editing),
@@ -118,7 +115,6 @@ const api: Api = {
   interviewGenerate: (request) => ipcRenderer.invoke(IpcChannel.interviewGenerate, request),
   interviewCancel: () => ipcRenderer.invoke(IpcChannel.interviewCancel),
   interviewCopy: () => ipcRenderer.invoke(IpcChannel.interviewCopy),
-  interviewSetRole: (id, role) => ipcRenderer.invoke(IpcChannel.interviewSetRole, id, role),
   onInterviewState: (cb) => subscribe<InterviewState>(IpcChannel.interviewState, cb),
   onInterviewChunk: (cb) => subscribe<InterviewChunk>(IpcChannel.interviewChunk, cb),
 };

@@ -70,15 +70,17 @@ describe('починка типов без потери неизвестных �
     expect('recentNotes' in data).toBe(false);
   });
 
-  it('режим и собеседование под защитой схемы: неверный тип чинится, профиль кандидата переживает починку', () => {
-    expect(SETTINGS_SCHEMA).toHaveProperty('mode.type', 'string');
+  it('настройки ответа под защитой схемы: неверный тип чинится, прежние поля до миграции переживают починку; режима и предметов в схеме нет', () => {
+    for (const gone of ['mode', 'autoHint', 'profiles', 'activeProfileId', 'systemPrompt', 'replicaCount']) expect(SETTINGS_SCHEMA).not.toHaveProperty(gone);
+    expect(SETTINGS_SCHEMA).toHaveProperty('vocabulary.type', 'array');
+    expect(SETTINGS_SCHEMA).toHaveProperty('answerInstructions.type', 'string');
     expect(SETTINGS_SCHEMA).toHaveProperty('interview.type', 'object');
-    const broken = { mode: 5, interview: 'мусор', profiles };
+    const broken = { interview: 'мусор', profiles };
     const { data, changed } = repairTypes(broken, SETTINGS_SCHEMA, sanitizeSettings(broken) as unknown as Record<string, unknown>);
     expect(changed).toBe(true);
-    expect(data.mode).toBe('lesson');
-    expect(data.interview).toMatchObject({ autoAnswer: false, withScreen: false });
-    const good = { mode: 'interview', interview: { candidate: { name: 'Иван' } } };
+    expect(data.interview).toEqual({ length: 'normal', endPauseMs: 900 });
+    expect(data.profiles).toEqual(profiles);
+    const good = { interview: { candidate: { name: 'Иван' } } };
     expect(repairTypes(good, SETTINGS_SCHEMA, sanitizeSettings(good) as unknown as Record<string, unknown>)).toEqual({ data: good, changed: false });
   });
 

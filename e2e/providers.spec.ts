@@ -60,7 +60,7 @@ test('OpenAI: фраза уходит на свой сервер по ключу
     expect(request.field('language')).toEqual(['ru']);
     expect(request.field('keywords[]')).toEqual(['дробь', 'общий знаменатель']);
     expect(request.body.includes(Buffer.from('RIFF'))).toBe(true);
-    await expect(lines(page).first()).toContainText('Преподаватель: Ответ подставного OpenAI');
+    await expect(lines(page).first()).toContainText('Я: Ответ подставного OpenAI');
     expect(deepgram.attempts).toHaveLength(0);
   });
 });

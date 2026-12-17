@@ -1,7 +1,9 @@
 // Версия схемы файла настроек и шаги миграции. Чистые функции, без Electron.
 import { normalizeAccelerator, HOTKEY_IDS } from '../shared/hotkeys';
+import { parseVocabulary } from '../shared/vocabulary';
+import { LEGACY_BUILT_IN_PROMPTS } from './settings-legacy-prompts';
 
-export const SETTINGS_SCHEMA_VERSION = 3;
+export const SETTINGS_SCHEMA_VERSION = 4;
 
 type Raw = Record<string, unknown>;
 /** Что известно о файлах рядом с настройками: сам файл настроек об этом не знает. */
@@ -9,6 +11,9 @@ export interface MigrationContext {
   hasDeepgramKey?: boolean;
 }
 type Step = (data: Raw, context: MigrationContext) => Raw;
+
+const record = (raw: unknown): Raw => (typeof raw === 'object' && raw !== null && !Array.isArray(raw) ? (raw as Raw) : {});
+const filled = (raw: unknown): string => (typeof raw === 'string' ? raw.trim() : '');
 
 /** Признаки того, что приложением уже пользовались до появления мастера первого запуска. */
 const USAGE_KEYS = ['welcomeVersion', 'welcomeShown', 'model', 'systemPrompt', 'bounds', 'hintBarDismissed', 'lastNotePath', 'profiles', 'sttProvider'];
@@ -50,7 +55,110 @@ const STEPS: Step[] = [
     if (rest.sttProvider === undefined && context.hasDeepgramKey && usedBefore) rest.sttProvider = 'deepgram';
     return rest;
   },
+  // 4: один сеанс без режимов и предметов (ADR 0011). Всё своё переезжает: промпты и словари — в «Как отвечать»,
+  // профиль кандидата — в текст конспекта «Обо мне» (файл пишет main после запуска), снимок — на верхний уровень.
+  (data) => {
+    const rest: Raw = { ...data };
+    const usedBefore = (typeof rest.schemaVersion === 'number' && rest.schemaVersion > 0) || USAGE_KEYS.some((key) => rest[key] !== undefined);
+    const interview = record(rest.interview);
+    const { instructions, vocabulary } = mergeSubjects(rest);
+    if (vocabulary.length > 0) rest.vocabulary = vocabulary;
+    if (instructions !== '') rest.answerInstructions = instructions;
+    rest.withScreen = interview.withScreen === true;
+    // У кого ответы уже шли, тот платил ключом Anthropic: так и продолжает. Новая установка берёт умолчание.
+    if (usedBefore) rest.answerSource = 'anthropic';
+    const note = profileNote(record(interview.candidate), filled(interview.context));
+    if (note !== '') {
+      rest.profileNoteText = note;
+      rest.profileNoteOpen = rest.mode === 'interview';
+    }
+    const kept: Raw = {};
+    if (interview.length !== undefined) kept.length = interview.length;
+    if (interview.endPauseMs !== undefined) kept.endPauseMs = interview.endPauseMs;
+    if (rest.interview !== undefined) rest.interview = kept;
+    // «Прошлый/Следующий ответ» листать больше нечего: один ответ на экране.
+    if (rest.hotkeys !== undefined) {
+      const hotkeys = { ...record(rest.hotkeys) };
+      delete hotkeys.previous;
+      delete hotkeys.next;
+      rest.hotkeys = hotkeys;
+    }
+    for (const key of ['mode', 'autoHint', 'replicaCount', 'profiles', 'activeProfileId', 'systemPrompt']) delete rest[key];
+    return rest;
+  },
 ];
+
+/** Свой ли промпт: встроенный любой прежней версии не переносится, он был лишь умолчанием. */
+function ownPrompt(raw: unknown): string {
+  const text = filled(raw);
+  return text === '' || LEGACY_BUILT_IN_PROMPTS.some((built) => built.trim() === text) ? '' : text;
+}
+
+/** Предметы → одно поле «Как отвечать» и один словарь. Ничего не выбрасывается: лишние термины — строкой в инструкции. */
+function mergeSubjects(data: Raw): { instructions: string; vocabulary: string[] } {
+  const profiles = Array.isArray(data.profiles) ? data.profiles.map(record) : [];
+  const general = profiles.find((p) => p.id === 'default');
+  const parts: string[] = [];
+  const add = (header: string, prompt: string) => {
+    if (prompt !== '') parts.push(`${header}\n${prompt}`);
+  };
+  const subject = (name: unknown, fallback: string) => `— из предмета «${filled(name) || fallback}» —`;
+  add(subject(general?.name, 'Общий'), ownPrompt(data.systemPrompt));
+  for (const p of profiles) if (p.id !== 'default' && typeof p.id === 'string') add(subject(p.name, p.id), ownPrompt(p.prompt));
+  add('— из собеседования —', ownPrompt(record(data.interview).systemPrompt));
+  const all = [...(general ? [general] : []), ...profiles.filter((p) => p !== general)].flatMap((p) => (Array.isArray(p.vocabulary) ? p.vocabulary.filter((t): t is string => typeof t === 'string') : []));
+  const vocabulary = parseVocabulary(all.join('\n'));
+  const taken = new Set(vocabulary.map((t) => t.toLowerCase()));
+  const extra: string[] = [];
+  for (const term of all.map((t) => t.trim().replace(/\s+/g, ' ')).filter((t) => t !== '')) {
+    const key = term.toLowerCase();
+    if (taken.has(key)) continue;
+    taken.add(key);
+    extra.push(term);
+  }
+  if (extra.length > 0) parts.push(`Термины: ${extra.join(', ')}`);
+  return { instructions: parts.join('\n\n'), vocabulary };
+}
+
+const WORK_LINES = [
+  ['role', 'Должность'],
+  ['period', 'Период'],
+  ['duties', 'Обязанности'],
+  ['results', 'Результаты'],
+] as const;
+
+const PROFILE_SECTIONS = [
+  ['targetRole', 'Должность'],
+  ['experience', 'Опыт работы'],
+  ['education', 'Образование'],
+  ['skills', 'Навыки'],
+  ['projects', 'Проекты'],
+  ['techStack', 'Стек'],
+  ['salary', 'Зарплата'],
+  ['relocation', 'Переезд'],
+  ['unconfirmed', 'Ограничения'],
+  ['context', 'Контекст встречи'],
+  ['resumeText', 'Текст резюме'],
+] as const;
+
+/** Профиль кандидата → Markdown «Обо мне». Пусто, если заполнять было нечем. */
+export function profileNote(candidate: Raw, context: string): string {
+  const work = (Array.isArray(candidate.experience) ? candidate.experience.map(record) : [])
+    .map((entry, index) => {
+      const lines = WORK_LINES.filter(([key]) => filled(entry[key]) !== '').map(([key, label]) => `${label}: ${filled(entry[key])}`);
+      const company = filled(entry.company);
+      if (company === '' && lines.length === 0) return '';
+      return `### ${company || `Место работы ${index + 1}`}${lines.length > 0 ? `\n\n${lines.join('\n')}` : ''}`;
+    })
+    .filter((block) => block !== '');
+  const body = PROFILE_SECTIONS.map(([key, title]) => {
+    const text = key === 'experience' ? work.join('\n\n') : key === 'context' ? context : filled(candidate[key]);
+    return text === '' ? '' : `## ${title}\n\n${text}`;
+  }).filter((section) => section !== '');
+  const name = filled(candidate.name);
+  if (name === '' && body.length === 0) return '';
+  return `# Обо мне\n\n${[...(name === '' ? [] : [`Имя: ${name}`]), ...body].join('\n\n')}\n`;
+}
 
 export interface MigrationResult {
   data: Raw;

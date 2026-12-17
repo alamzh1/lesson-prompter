@@ -6,8 +6,7 @@ import { join } from 'node:path';
 import { expect, test, type ElectronApplication, type Page } from '@playwright/test';
 import { strings } from '../src/renderer/strings';
 import { HOTKEYS } from '../src/shared/hotkeys';
-import { DEFAULT_SYSTEM_PROMPT, SCREEN_DEFAULT_QUESTION } from '../src/shared/llm';
-import { SCREEN_ABSENT_NOTE } from '../src/main/hints/context';
+import { SESSION_SYSTEM_PROMPT } from '../src/shared/interview';
 import { COMPACT_SIZE, WELCOME_VERSION } from '../src/main/window-geometry';
 import { startFakeAnthropic, type FakeAnthropic } from './fake-anthropic';
 import { startFakeDeepgram } from './fake-deepgram';
@@ -35,6 +34,14 @@ const hotkey = (accelerator: string) => app.evaluate((_e, a) => (globalThis as n
 const bounds = () => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().find((w) => w.webContents.getURL().includes('index.html'))?.getBounds());
 const injectFinal = (speaker: 'student' | 'teacher', text: string, eventId: string) =>
   app.evaluate((_e, e) => (globalThis as never as { __lpTest: { injectFinal(x: unknown): void } }).__lpTest.injectFinal({ ...e, ts: Date.now() }), { id: eventId, speaker, text });
+const voice = (source: 'student' | 'teacher', speaking: boolean) =>
+  app.evaluate((_e, a) => (globalThis as never as { __lpTest: { injectVoice(s: string, v: boolean): void } }).__lpTest.injectVoice(a.source, a.speaking), { source, speaking });
+/** Реплика целиком, как от детектора речи и распознавания: речь, финал, тишина. Реплика закрывается по паузе или по речи другой стороны. */
+const say = async (speaker: 'student' | 'teacher', text: string, eventId: string) => {
+  await voice(speaker, true);
+  await injectFinal(speaker, text, eventId);
+  await voice(speaker, false);
+};
 const saveKey = async () => {
   expect(await page.evaluate((key) => window.api.saveApiKey(key), API_KEY)).toEqual({ ok: true });
 };
@@ -56,7 +63,12 @@ const startSessionDiscarding = async () => {
   await expect(id('session-strip')).toBeVisible();
 };
 const lastBody = () => server.requests.at(-1)?.body as { system: { text: string; cache_control?: unknown }[]; messages: { role: string; content: unknown }[]; max_tokens: number };
-const lastUserText = () => String(lastBody().messages.at(-1)?.content);
+const lastUserText = (): string => {
+  const content = lastBody().messages.at(-1)?.content;
+  return typeof content === 'string' ? content : ((content as { type: string; text?: string }[]).find((p) => p.type === 'text')?.text ?? '');
+};
+const lastQuestion = () => /<question>\n([\s\S]*?)\n<\/question>/.exec(lastUserText())?.[1];
+const answerStatus = () => seam(app, (s) => s.interviewState().answer?.status ?? null);
 
 /** Всё работает: подставной микрофон и Deepgram, ошибок нет, поэтому полоска в одну строку. */
 async function startClean(dir: string): Promise<void> {
@@ -181,29 +193,27 @@ test.describe('полоска', () => {
     expect((await seam(app, (s) => s.trayItems().map((i) => i.label)))).not.toContain(strings.tray.endSession);
   });
 
-  test('новый сеанс очищает чат и расшифровку; завершение их не очищает', async () => {
+  test('новый сеанс очищает ответ и расшифровку; завершение их не очищает', async () => {
     await start(data);
     await saveKey();
     await startSession();
     await injectFinal('student', 'Почему небо голубое?', 's1');
     await id('question').fill('первый');
     await id('ask').click();
-    await expect.poll(() => seam(app, (s) => s.hintHistory().length)).toBe(1);
-    await expect.poll(() => seam(app, (s) => s.hintHistory()[0]?.status)).toBe('done');
+    await expect.poll(answerStatus).toBe('done');
     await id('session-end').click();
     await expect(id('session-start')).toBeVisible();
     expect(await seam(app, (s) => s.transcript().length)).toBe(1);
-    expect(await seam(app, (s) => s.hintHistory().length)).toBe(1);
-    await expect(id('position')).toHaveText('1 из 1');
+    await expect(id('interview-reply')).toHaveText('Ответ 1');
 
     // Урок не экспортирован: новый сеанс сначала спрашивает (e2e/lesson-guard.spec.ts), здесь — «Не сохранять».
     await id('session-start').click();
     await id('lesson-guard-discard').click();
     await expect(id('session-strip')).toBeVisible();
     expect(await seam(app, (s) => s.transcript().length)).toBe(0);
-    expect(await seam(app, (s) => s.hintHistory().length)).toBe(0);
+    expect(await answerStatus()).toBeNull();
     await id('session-end').click();
-    await expect(id('position')).toHaveText('');
+    await expect(id('interview-reply')).toHaveText(strings.interview.replyEmpty);
     await expect(id('transcript-line')).toHaveCount(0);
   });
 });
@@ -220,9 +230,9 @@ test.describe('ответ под полоской', () => {
 
     await expect.poll(async () => (await bounds())?.height).toBe(COMPACT_SIZE.answer);
     await expect(id('answer')).toBeVisible();
-    await expect(id('answer-text')).toContainText('Первая часть.');
-    await expect(id('answer')).toHaveAttribute('data-state', 'streaming');
-    await expect(id('answer')).toHaveAttribute('data-state', 'done');
+    await expect(id('interview-reply')).toContainText('Первая часть.');
+    await expect(id('answer')).toHaveAttribute('data-state', 'generating');
+    await expect(id('answer')).toHaveAttribute('data-state', 'ready');
     await expect(id('question')).toHaveValue('');
     expect(await seam(app, (s) => s.escapeRegistered())).toBe(true);
 
@@ -276,8 +286,8 @@ test.describe('ответ под полоской', () => {
 
       await hotkey(HOTKEYS.askText);
       await expect.poll(() => server.requests.length).toBe(1);
-      expect(lastUserText()).toContain('Почему дробь не сокращается?');
-      await expect(id('answer')).toHaveAttribute('data-state', 'done');
+      expect(lastQuestion()).toBe('Почему дробь не сокращается?');
+      await expect(id('answer')).toHaveAttribute('data-state', 'ready');
       expect(frontPid(), 'активным осталось то же приложение').toBe(pid);
       expect(await focused(), 'окно не взяло фокус').toBe(false);
       expect((await bounds())?.height).toBe(COMPACT_SIZE.answer);
@@ -291,7 +301,7 @@ test.describe('ответ под полоской', () => {
       await expect.poll(() => server.requests.length).toBe(2);
       await expect.poll(focused, { timeout: 5000 }).toBe(false);
       expect(frontPid()).toBe(pid);
-      await expect(id('answer')).toHaveAttribute('data-state', 'done');
+      await expect(id('answer')).toHaveAttribute('data-state', 'ready');
 
       // Окно показано без фокуса: из скрытого состояния тот же путь.
       await seam(app, (s) => s.toggle());
@@ -306,7 +316,7 @@ test.describe('ответ под полоской', () => {
     }
   });
 
-  test('одинаково в сеансе и вне его: просьба разобрать экран, потом вопрос ученика, потом свой текст', async () => {
+  test('одинаково в сеансе и вне его: пустая лента — «нечего отвечать», потом реплика собеседника, потом свой текст', async () => {
     await start(data);
     await saveKey();
 
@@ -318,96 +328,73 @@ test.describe('ответ под полоской', () => {
       await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
 
       await hotkey(HOTKEYS.askText);
-      await expect.poll(() => server.requests.length, 'нет вопроса и расшифровки — уходит просьба разобрать экран').toBe(before + 1);
-      expect(lastUserText()).toContain(SCREEN_DEFAULT_QUESTION);
-      await expect(id('answer')).toHaveAttribute('data-state', 'done');
+      await page.waitForTimeout(300);
+      expect(server.requests.length, 'ни вопроса, ни реплики — запроса нет').toBe(before);
+      expect(await seam(app, (s) => s.interviewState().answer)).toBeNull();
 
-      await injectFinal('student', 'Как найти общий знаменатель?', `s-${String(inSession)}`);
+      await say('student', 'Как найти общий знаменатель?', `s-${String(inSession)}`);
+      await expect.poll(() => seam(app, (s) => s.interviewState().history.length)).toBe(1);
       await hotkey(HOTKEYS.askText);
-      await expect.poll(() => server.requests.length).toBe(before + 2);
-      expect(lastUserText()).toContain('Вопрос: Как найти общий знаменатель?');
-      await expect(id('answer-question')).toContainText(strings.chat.fromStudent);
-      await expect(id('answer')).toHaveAttribute('data-state', 'done');
+      await expect.poll(() => server.requests.length).toBe(before + 1);
+      expect(lastQuestion()).toBe('Как найти общий знаменатель?');
+      await expect.poll(answerStatus).toBe('done');
 
       await id('question').fill('свой вопрос');
       await hotkey(HOTKEYS.askText);
-      await expect.poll(() => server.requests.length).toBe(before + 3);
-      expect(lastUserText()).toContain('Вопрос: свой вопрос');
-      await expect(id('answer')).toHaveAttribute('data-state', 'done');
+      await expect.poll(() => server.requests.length).toBe(before + 2);
+      expect(lastQuestion()).toBe('свой вопрос');
+      await expect.poll(answerStatus).toBe('done');
       await expect(id('question')).toHaveValue('');
       if (inSession) await id('session-end').click();
-      else await id('end-session').click();
     }
   });
 });
 
 test.describe('контекст, записанный сервером', () => {
-  test('профиль, конспект с cache_control, последние 8 реплик, память чата, вопрос; реплики и вопрос после точки кэша', async () => {
+  test('промпт сеанса, конспект в <notes> с cache_control, последние 12 реплик «Я/Собеседник», прежние ответы, вопрос — после точки кэша', async () => {
     await start(data);
     await saveKey();
     await openNotes('# Дроби\n\nКОНСПЕКТ-МЕТКА\n');
     await startSession();
-    for (let i = 0; i < 10; i++) await injectFinal(i % 2 ? 'teacher' : 'student', `реплика-номер-${i}`, `r${i}`);
+    for (let i = 0; i < 14; i++) await say(i % 2 ? 'teacher' : 'student', `реплика-номер-${i}`, `r${i}`);
+    await expect.poll(() => seam(app, (s) => s.interviewState().history.length), { timeout: 20_000 }).toBe(14);
     await id('question').fill('первый вопрос');
     await id('ask').click();
-    await expect.poll(() => seam(app, (s) => s.hintHistory()[0]?.status)).toBe('done');
+    await expect.poll(answerStatus).toBe('done');
     await id('question').fill('второй вопрос');
     await id('question').press('Enter');
     await expect.poll(() => server.requests.length).toBe(2);
 
     const body = lastBody();
     expect(body.system).toHaveLength(2);
-    expect(body.system[0]?.text).toBe(DEFAULT_SYSTEM_PROMPT);
+    expect(body.system[0]?.text).toBe(SESSION_SYSTEM_PROMPT);
     expect(body.system[0]?.cache_control).toBeUndefined();
-    expect(body.system[1]?.text).toContain('КОНСПЕКТ-МЕТКА');
+    expect(body.system[1]?.text).toBe('<notes>\n# Дроби\n\nКОНСПЕКТ-МЕТКА\n</notes>');
     expect(body.system[1]?.cache_control).toEqual({ type: 'ephemeral' });
     expect(JSON.stringify(body.system)).not.toContain('реплика-номер');
     expect(JSON.stringify(body.system)).not.toContain('второй вопрос');
 
-    expect(body.messages.map((m) => m.role)).toEqual(['user', 'assistant', 'user']);
-    expect(body.messages[0]?.content).toBe('первый вопрос');
-    expect(body.messages[1]?.content).toBe('Ответ 1');
+    expect(body.messages.map((m) => m.role)).toEqual(['user']);
     const last = lastUserText();
-    for (let i = 2; i < 10; i++) expect(last).toContain(`реплика-номер-${i}`);
+    for (let i = 2; i < 14; i++) expect(last).toContain(`реплика-номер-${i}`);
     expect(last).not.toContain('реплика-номер-1\n');
     expect(last).not.toContain('реплика-номер-0');
-    expect(last.indexOf('реплика-номер-9')).toBeLessThan(last.indexOf('второй вопрос'));
-
-    // Честная подпись: что на самом деле ушло.
-    await id('session-expand').click();
-    await expect(id('answer-context')).toHaveAttribute('data-context', 'lesson');
-    await expect(id('answer-context')).toContainText('реплик: 8');
-    await expect(id('answer-context')).toContainText(strings.chat.contextNotes);
+    expect(last).toContain('Собеседник: реплика-номер-12');
+    expect(last).toContain('Я: реплика-номер-13');
+    expect(last).toMatch(/<earlier_answers>[\s\S]*первый вопрос[\s\S]*Ответ 1[\s\S]*<\/earlier_answers>/);
+    expect(last.indexOf('реплика-номер-13')).toBeLessThan(last.indexOf('второй вопрос'));
+    expect(lastQuestion()).toBe('второй вопрос');
   });
 
-  test('запрос без контекста не выдаётся за ответ по контексту', async () => {
+  test('конспекта нет — модель знает, что фактов нет', async () => {
     await start(data);
     await saveKey();
     await startSession();
     await id('question').fill('просто вопрос');
     await id('ask').click();
     await expect.poll(() => server.requests.length).toBe(1);
-    expect(server.requests[0]?.body.messages).toEqual([{ role: 'user', content: `просто вопрос\n${SCREEN_ABSENT_NOTE}` }]);
-    await expect(id('answer-context')).toHaveAttribute('data-context', 'none');
-    await expect(id('answer-context')).toHaveText(strings.chat.contextNone);
-    await page.keyboard.press('Escape');
-    await seam(app, (s) => s.pressGlobalEscape());
-    await expect(id('session-preview')).toContainText(strings.chat.contextNone);
-  });
-
-  test('число реплик настраивается', async () => {
-    await start(data);
-    await saveKey();
-    await setSettings({ replicaCount: 2 });
-    await injectFinal('student', 'реплика-а', 'a');
-    await injectFinal('teacher', 'реплика-б', 'b');
-    await injectFinal('teacher', 'реплика-в', 'c');
-    await id('question').fill('q');
-    await id('ask').click();
-    await expect.poll(() => server.requests.length).toBe(1);
-    expect(lastUserText()).not.toContain('реплика-а');
-    expect(lastUserText()).toContain('реплика-б');
-    expect(lastUserText()).toContain('реплика-в');
+    expect(lastBody().system[1]?.text).toMatch(/^<notes>\n.*не открыт/);
+    expect(lastQuestion()).toBe('просто вопрос');
   });
 
   test('прокрутка к разделу: в запросе выдержка этого раздела; и в просмотре, и в редакторе', async () => {
@@ -429,7 +416,7 @@ test.describe('контекст, записанный сервером', () => {
     expect(excerpt().length).toBeLessThanOrEqual(8200);
     expect(excerpt()).toContain('МЕТКА-5');
     expect(excerpt()).not.toContain('МЕТКА-1');
-    await expect(id('answer')).toHaveAttribute('data-state', 'done');
+    await expect.poll(answerStatus).toBe('done');
 
     // Редактор: курсор в начале файла, на экране раздел 3. Важно то, что видно.
     await hotkey(HOTKEYS.tabNotes);
@@ -452,184 +439,68 @@ test.describe('контекст, записанный сервером', () => {
     expect(excerpt(), 'не начало файла по курсору').not.toContain('МЕТКА-6');
   });
 
-  test('снимок в каждом ответе, только в текущем сообщении; конспект приоритетнее; геометрия полоски цела; кнопки «+ экран» нет', async () => {
+  test('«Снимок к ответу» включён: снимок только в сообщении пользователя, после точки кэша; геометрия полоски цела', async () => {
     await start(data);
     await saveKey();
     await seam(app, (s) => s.setScreenMode('synthetic'));
+    await setSettings({ withScreen: true });
     await openNotes('# Дроби\n\nКОНСПЕКТ-МЕТКА\n');
     await startSession();
-    await expect(id('session-screen')).toHaveCount(0);
     expect(await id('session-strip').evaluate((el) => el.scrollWidth <= el.clientWidth), 'полоска без переполнения').toBe(true);
     await expect(id('ask')).toBeVisible();
 
-    await injectFinal('student', 'Почему дробь не сокращается?', 's1');
     await id('question').fill('первый');
     await id('ask').click();
-    await expect.poll(() => seam(app, (s) => s.hintHistory()[0]?.status)).toBe('done');
-    const images = () => lastBody().messages.filter((m) => Array.isArray(m.content));
-    expect(images()).toHaveLength(1);
-    expect(lastBody().messages.at(-1)).toBe(images()[0]);
-    const parts = images()[0]?.content as { type: string; text?: string }[];
+    await expect.poll(answerStatus).toBe('done');
+    const parts = lastBody().messages[0]?.content as { type: string; text?: string }[];
     expect(parts[0]?.type).toBe('image');
-    expect(parts[1]?.text).toContain('опирайся на конспект');
+    expect(parts[1]?.text).toContain('<question>\nпервый\n</question>');
     expect((await bounds())?.height).toBe(COMPACT_SIZE.answer);
     const system = lastBody().system;
     expect(system.at(-1)?.cache_control, 'точка кэша на месте').toEqual({ type: 'ephemeral' });
     expect(JSON.stringify(system), 'снимок после точки кэша').not.toContain('"image"');
-
-    await id('question').fill('следом');
-    await id('ask').click();
-    await expect.poll(() => seam(app, (s) => s.hintHistory()[1]?.status)).toBe('done');
-    expect(images(), 'старый снимок заново не уходит').toHaveLength(1);
-    expect(lastBody().messages.at(-1)).toBe(images()[0]);
-    expect(lastBody().messages[0]?.content).toContain('снимок экрана');
-    expect(lastBody().system).toEqual(system);
-    expect((await seam(app, (s) => s.hintHistory())).map((h) => h.withScreen)).toEqual([true, true]);
-  });
-
-  test('в полоске снимок удался без конспекта и реплик: в превью нет «только по вопросу»', async () => {
-    await start(data);
-    await saveKey();
-    await seam(app, (s) => s.setScreenMode('synthetic'));
-    await startSession();
-    await id('question').fill('вопрос');
-    await id('ask').click();
-    await expect.poll(() => seam(app, (s) => s.hintHistory()[0]?.status)).toBe('done');
-    await expect(id('answer-context')).toHaveText(strings.chat.contextUsed([strings.chat.contextScreen]));
-    await id('session-answer-collapse').click();
-    await expect(id('session-preview')).toBeVisible();
-    await expect(id('session-preview')).not.toContainText(strings.chat.contextNone);
-  });
-
-  test('в полоске ход без снимка: пометка видна и в свёрнутом ответе, геометрия цела', async () => {
-    await start(data);
-    await saveKey();
-    await startSession();
-    await id('question').fill('вопрос');
-    await id('ask').click();
-    await expect.poll(() => seam(app, (s) => s.hintHistory()[0]?.status)).toBe('done');
-    await expect(id('answer-no-screen')).toBeVisible();
-    await expect.poll(async () => (await bounds())?.height).toBe(COMPACT_SIZE.answer);
-    await id('session-answer-collapse').click();
-    await expect(id('session-preview-no-screen')).toBeVisible();
-    await expect.poll(async () => (await bounds())?.height).toBe(COMPACT_SIZE.preview);
+    expect(await seam(app, (s) => s.screenCaptureCount())).toBe(1);
   });
 });
 
-test.describe('автоподсказка', () => {
-  test('выключена по умолчанию: вопрос ученика денег не тратит', async () => {
+test.describe('ответ только по нажатию', () => {
+  test('вопрос собеседника в сеансе денег не тратит; в настройках автоподсказки нет', async () => {
     await start(data);
     await saveKey();
     await startSession();
-    await injectFinal('student', 'Почему дробь не сокращается?', 's1');
+    await say('student', 'Почему дробь не сокращается?', 's1');
+    await expect.poll(() => seam(app, (s) => s.interviewState().question?.text ?? null)).toBe('Почему дробь не сокращается?');
     await page.waitForTimeout(400);
     expect(server.requests).toHaveLength(0);
-  });
-
-  test('включена: только вопрос ученика, пауза от повторов, без снимка; вкладка и телесуфлёр на месте; предупреждение о расходах', async () => {
-    await start(data);
-    await saveKey();
-    await openNotes();
-    await setSettings({ autoHint: true });
-    await hotkey(HOTKEYS.tabNotes);
-    await id('session-start').click();
-    await expect(id('session-strip')).toBeVisible();
-    await id('session-expand').click();
-    await hotkey(HOTKEYS.tabNotes);
-    await expect(id('notes-view')).toBeVisible();
-    await id('teleprompter-toggle').click();
-    await expect(id('teleprompter-toggle')).toHaveText(strings.notes.teleprompterStop);
-
-    // Подставной экран доступен: снимка нет потому, что автоподсказка его не просит, а не из-за отказа.
-    await seam(app, (s) => s.setScreenMode('synthetic'));
-    await injectFinal('teacher', 'Почему дробь не сокращается?', 't1');
-    await injectFinal('student', 'Да, понятно, спасибо большое.', 's0');
-    await page.waitForTimeout(200);
-    expect(server.requests).toHaveLength(0);
-
-    await injectFinal('student', 'Почему дробь не сокращается?', 's1');
-    await expect.poll(() => server.requests.length).toBe(1);
-    await expect.poll(() => seam(app, (s) => s.hintHistory()[0]?.status)).toBe('done');
-    expect(lastUserText()).toContain('Вопрос: Почему дробь не сокращается?');
-    expect(JSON.stringify(lastBody().messages)).not.toContain('"image"');
-    expect((await seam(app, (s) => s.hintHistory()))[0]).toMatchObject({ origin: 'auto', withScreen: false });
-    expect((await seam(app, (s) => s.hintHistory()))[0]?.screenSkipped).toBeUndefined();
-    expect(await seam(app, (s) => s.screenCaptureCount()), 'захват даже не вызывался').toBe(0);
-    await expect(id('answer-no-screen'), 'пометка не врёт: снимка никто не просил').toHaveCount(0);
-
-    await expect(id('notes-view'), 'вкладка не сменилась').toBeVisible();
-    await expect(id('teleprompter-toggle'), 'телесуфлёр идёт').toHaveText(strings.notes.teleprompterStop);
-    const first = await id('notes-view').evaluate((el) => el.scrollTop);
-    await expect.poll(() => id('notes-view').evaluate((el) => el.scrollTop)).toBeGreaterThan(first);
-
-    // Вопросы подряд и повторы одной реплики: больше ни одного запроса.
-    await injectFinal('student', 'Как найти общий знаменатель?', 's2');
-    await injectFinal('student', 'Почему дробь не сокращается?', 's1');
-    await page.waitForTimeout(300);
-    expect(server.requests).toHaveLength(1);
-  });
-
-  test('в полоске: подсказка видна коротко, ответ сам не раскрывается; запрос преподавателя не отменяется', async () => {
-    await start(data);
-    await saveKey();
-    await setSettings({ autoHint: true });
-    await startSession();
-    await injectFinal('student', 'Почему дробь не сокращается?', 's1');
-    await expect.poll(() => server.requests.length).toBe(1);
-    await expect(id('session-preview-text')).toContainText('Ответ 1');
-    expect((await bounds())?.height).toBe(COMPACT_SIZE.preview);
-    expect((await seam(app, (s) => s.sessionState())).answerOpen).toBe(false);
-
-    await id('session-end').click();
-    await startSessionDiscarding();
-    server.queue({ chunks: ['медленно'], firstDelayMs: 800 });
-    await id('question').fill('мой вопрос');
-    await id('ask').click();
-    await expect.poll(() => server.requests.length).toBe(1 + 1);
-    await injectFinal('student', 'Как найти общий знаменатель?', 's2');
-    await page.waitForTimeout(200);
-    expect(server.requests, 'занято: авто не сработало').toHaveLength(2);
-    expect(server.requests[1]?.aborted).toBe(false);
-    await expect.poll(() => seam(app, (s) => s.hintHistory()[0]?.status)).toBe('done');
-  });
-
-  test('настройка предупреждает о расходах', async () => {
-    await start(data);
+    await expect(id('session-auto')).toHaveCount(0);
     const [settings] = await Promise.all([app.waitForEvent('window'), page.evaluate(() => void window.api.openSettings())]);
     await settings.locator('[data-testid=settings]').waitFor();
-    await expect(settings.locator('[data-testid=auto-hint]')).not.toBeChecked();
-    await expect(settings.locator('[data-testid=auto-hint-warning]')).toHaveText(strings.settings.autoHintWarning);
-    await settings.locator('[data-testid=auto-hint]').check();
-    await expect.poll(() => page.evaluate(async () => (await window.api.getSettings()).autoHint)).toBe(true);
+    await expect(settings.locator('[data-testid=auto-hint]')).toHaveCount(0);
+    expect(await page.evaluate(async () => 'autoHint' in (await window.api.getSettings()))).toBe(false);
     await settings.close();
   });
 });
 
-test.describe('профили и расходы', () => {
-  test('профиль: свой промпт, длина и формат доходят до запроса; счётчик по usage в настройках', async () => {
+test.describe('«Как отвечать» и расходы', () => {
+  test('«Как отвечать» идёт блоком <user_instructions>; выбора предмета нет; счётчик по usage в настройках', async () => {
     await start(data);
     await saveKey();
     const [settings] = await Promise.all([app.waitForEvent('window'), page.evaluate(() => void window.api.openSettings())]);
     const s = (name: string) => settings.locator(`[data-testid=${name}]`);
     await s('settings').waitFor();
-    await s('profile-new-name').fill('Математика');
-    await s('profile-add').click();
-    await expect(s('profile-p1')).toBeChecked();
-    await s('system-prompt').fill('Ты помогаешь учителю математики.');
-    await s('save-prompt').click();
-    await s('length-long').check();
-    await s('format-steps').check();
-    await s('replica-count').fill('3');
-    await expect.poll(() => page.evaluate(async () => (await window.api.getSettings()).replicaCount)).toBe(3);
+    await expect(settings.locator('[data-testid^=profile-]')).toHaveCount(0);
+    await expect(settings.locator('[data-testid^=format-]')).toHaveCount(0);
+    await s('answer-instructions').fill('Ты помогаешь учителю математики.');
+    await s('save-instructions').click();
+    await expect.poll(async () => (await page.evaluate(() => window.api.getSettings())).answerInstructions).toBe('Ты помогаешь учителю математики.');
 
     server.queue({ chunks: ['ответ'], usage: { input_tokens: 1000, cache_creation_input_tokens: 2000, cache_read_input_tokens: 4000 }, outputTokens: 500 });
     await id('question').fill('q');
     await id('ask').click();
     await expect.poll(() => server.requests.length).toBe(1);
     const body = lastBody();
-    expect(body.system[0]?.text).toContain('Ты помогаешь учителю математики.');
-    expect(body.system[0]?.text).toContain('шаги');
-    expect(body.max_tokens).toBe(1600);
+    expect(body.system[0]?.text).toBe(`${SESSION_SYSTEM_PROMPT}\n\n<user_instructions>\nТы помогаешь учителю математики.\n</user_instructions>`);
+    expect(body.max_tokens).toBe(800);
 
     await expect.poll(() => seam(app, (a) => a.cost().requests)).toBe(1);
     // Haiku: 1000×0,10 + 2000×0,125 + 4000×0,01 + 500×0,50 = 640 на миллион.
@@ -637,12 +508,12 @@ test.describe('профили и расходы', () => {
     await expect(s('cost-total')).toContainText('$0.0006', { timeout: 5000 });
     await expect(s('cost-tokens')).toContainText('2000');
 
-    // Вернуться на общий профиль: прежний промпт на месте.
-    await s('profile-default').check();
-    await expect(s('system-prompt')).toHaveValue(DEFAULT_SYSTEM_PROMPT);
-    await s('profile-p1').check();
-    await s('profile-delete').click();
-    await expect(s('profile-default')).toBeChecked();
+    // «Длина ответа» в настройках — та же, что у «Короче/Подробнее»: следующий запрос с длинной.
+    await s('length-long').check();
+    await expect.poll(async () => (await page.evaluate(() => window.api.getSettings())).interview.length).toBe('long');
+    await s('interview-pause').fill('1500');
+    await s('interview-pause').press('Enter');
+    await expect.poll(async () => (await page.evaluate(() => window.api.getSettings())).interview.endPauseMs).toBe(1500);
     await settings.close();
   });
 });
@@ -666,16 +537,16 @@ test.describe('нет ключа или разрешения', () => {
     await id('ask').click();
     await expect.poll(() => server.requests.length).toBe(1);
     expect(lastBody().system[1]?.text).toContain('КОНСПЕКТ-МЕТКА');
-    await expect(id('answer-text')).toHaveText('Ответ 1');
+    await expect(id('interview-reply')).toHaveText('Ответ 1');
   });
 
-  test('нет ключа Anthropic: ошибка на виду, полоска работает', async () => {
+  test('нет ключа Anthropic: отказ на виду, полоска работает', async () => {
     await start(data);
     await startSession();
     await id('question').fill('вопрос');
     await id('ask').click();
-    await expect(id('answer-error')).toBeVisible();
-    await expect(id('answer-error')).toContainText(strings.errors.noKey);
+    await expect(page.locator('[data-testid=session-notice]', { hasText: strings.interview.refused['no-key'] })).toBeVisible();
+    await expect(id('question')).toHaveValue('вопрос');
     expect(server.requests).toHaveLength(0);
   });
 });
@@ -691,10 +562,13 @@ test('весь путь: подставной микрофон и Deepgram, ре
     await expect.poll(() => seam(app, (s) => s.cost().speechSeconds), { timeout: 20_000 }).toBeGreaterThan(0);
     fake.connections[0]?.results('реплика из настоящего пути', { isFinal: true, speechFinal: true });
     await expect.poll(() => seam(app, (s) => s.transcript().length)).toBe(1);
-    await id('question').fill('что сказал преподаватель?');
+    // Детектор в тесте пропускает всё подряд и конца речи не видит: тишину сообщаем сами, реплика закрывается по паузе.
+    await voice('teacher', false);
+    await expect.poll(() => seam(app, (s) => s.interviewState().history.length), { timeout: 10_000 }).toBe(1);
+    await id('question').fill('что я сказал?');
     await id('ask').click();
     await expect.poll(() => server.requests.length).toBe(1);
-    expect(lastUserText()).toContain('Преподаватель: реплика из настоящего пути');
+    expect(lastUserText()).toContain('Я: реплика из настоящего пути');
     await id('session-end').click();
     await expect(id('audio-dot')).toHaveAttribute('data-phase', 'off');
   }
@@ -711,11 +585,11 @@ test('20 вопросов: от нажатия до первого токена 
       (question) =>
         new Promise<number>((resolve) => {
           const started = performance.now();
-          const off = window.api.onHintChunk(() => {
+          const off = window.api.onInterviewChunk(() => {
             off();
             resolve(performance.now() - started);
           });
-          void window.api.hintRequest({ question });
+          void window.api.interviewGenerate({ question });
         }),
       question,
     );
@@ -723,12 +597,11 @@ test('20 вопросов: от нажатия до первого токена 
   const shots: number[] = [];
   for (let i = 0; i < 20; i++) {
     const shot = i % 2 === 1;
-    // Ход без снимка теперь только при отказе захвата: кадр не снимается и не кодируется.
-    if (shot) await seam(app, (s) => s.setScreenMode('synthetic'));
-    else await seam(app, (s) => s.setScreenMode('denied'));
+    await seam(app, (s) => s.setScreenMode('synthetic'));
+    await setSettings({ withScreen: shot });
     const ms = await measure(`вопрос ${i}`);
     (shot ? shots : times).push(ms);
-    await expect.poll(() => seam(app, (s) => s.hintHistory().at(-1)?.status)).toBe('done');
+    await expect.poll(answerStatus).toBe('done');
   }
   console.log(`Первый токен на тестовом сервере: без снимка макс. ${Math.round(Math.max(...times))} мс, со снимком макс. ${Math.round(Math.max(...shots))} мс`);
   expect(times).toHaveLength(10);

@@ -2,28 +2,15 @@
 // юнит-тестом, запустить её на этой машине негде.
 
 import type { AppTab, NotesPosition } from '../shared/ipc';
-import {
-  ANSWER_FORMATS,
-  ANSWER_LENGTHS,
-  clampReplicaCount,
-  DEFAULT_MODEL,
-  DEFAULT_PROFILE_ID,
-  DEFAULT_SYSTEM_PROMPT,
-  isKnownModel,
-  MAX_PROFILE_NAME_LENGTH,
-  MAX_PROFILES,
-  MAX_SYSTEM_PROMPT_LENGTH,
-  type AnswerFormat,
-  type AnswerLength,
-  type SubjectProfile,
-} from '../shared/llm';
+import { DEFAULT_MODEL, isKnownModel, isOpenAiModelId } from '../shared/llm';
+import { DEFAULT_ANSWER_SOURCE, isAnswerSource, type AnswerSource } from '../shared/answer-source';
 import type { CompactPanel } from '../shared/session';
 import { THEMES, UI_LANGUAGES, WIZARD_STEPS, type Theme, type UiLanguage, type WizardStatus } from '../shared/appearance';
 import { effectiveHotkeys, HOTKEY_IDS, normalizeAccelerator } from '../shared/hotkeys';
 import { clampFontSize, clampTeleprompterSpeed, RECENT_NOTES_MAX } from '../shared/notes';
 import { DEFAULT_STT_LANGUAGE, DEFAULT_STT_PROVIDER, isSttLanguage, isSttProvider, type SttLanguage, type SttProviderName } from '../shared/stt';
 import { parseVocabulary } from '../shared/vocabulary';
-import { APP_MODES, DEFAULT_APP_MODE, sanitizeInterviewSettings, type AppMode, type InterviewSettings } from '../shared/interview';
+import { MAX_STORED_INSTRUCTIONS, sanitizeInterviewSettings, type InterviewSettings } from '../shared/interview';
 import { whisperModel } from '../shared/whisper';
 
 export interface Rect { x: number; y: number; width: number; height: number }
@@ -37,7 +24,6 @@ export interface Settings {
   bounds?: Rect;
   opacity: number;
   model: string;
-  systemPrompt?: string;
   hintBarDismissed: boolean;
   /** Закрыта ли текущая версия напоминания. Считается по welcomeVersion. */
   welcomeShown: boolean;
@@ -55,10 +41,26 @@ export interface Settings {
   sttLanguage: SttLanguage;
   sttProvider: SttProviderName;
   whisperModel: string;
-  profiles: SubjectProfile[];
-  activeProfileId: string;
-  autoHint: boolean;
-  replicaCount: number;
+  /** Откуда берутся ответы. */
+  answerSource: AnswerSource;
+  /** Модель OpenAI по ключу; нет — по умолчанию из списка аккаунта. */
+  openaiModel?: string;
+  /** Модель подписки ChatGPT (slug); нет — первая из списка. */
+  chatgptModel?: string;
+  /** ext_agent_host_id для входа ChatGPT: urn:uuid, создаётся при первом входе и не меняется. Не секрет. */
+  chatgptHostId?: string;
+  /** Предупреждение «ответы расходуют лимит подписки» закрыто (R12.1). */
+  chatgptNoticeShown?: boolean;
+  /** «Как отвечать»: пожелания к ответам, идут блоком <user_instructions> после встроенного промпта. */
+  answerInstructions: string;
+  /** Словарь терминов для движка речи. */
+  vocabulary: string[];
+  /** Снимок экрана к ответу по нажатию. Выключен по умолчанию. */
+  withScreen: boolean;
+  /** Одноразово после миграции 3→4: текст профиля кандидата для конспекта «Обо мне». Стирается, когда файл записан. */
+  profileNoteText?: string;
+  /** Открыть ли «Обо мне» после переноса: программа была в «Собеседовании». */
+  profileNoteOpen?: boolean;
   /** Версия схемы файла; ведёт settings-migrations. */
   schemaVersion?: number;
   /** Только изменённые комбинации; '' — действие отключено. */
@@ -70,14 +72,18 @@ export interface Settings {
   exportDir?: string;
   wizardStatus?: WizardStatus;
   wizardStep: number;
-  mode: AppMode;
-  /** Отдельный ключ: настройки собеседования не трогают профили предмета и промпт урока. */
+  /** Настройки ответа сеанса (длина, пауза конца реплики); имя ключа осталось от режима «Собеседование». */
   interview: InterviewSettings;
 }
 
 
-/** Растёт, когда в напоминании первого запуска появляется новое: его показывают снова. 2 — речь, 3 — снимок при каждом ответе. */
-export const WELCOME_VERSION = 3;
+/**
+ * Растёт, когда в напоминании первого запуска появляется новое: его показывают снова. 2 — речь, 3 — снимок при каждом ответе,
+ * 5 — куда уходят данные по выбранному источнику (ChatGPT, OpenAI, Anthropic), снимок — только если включён.
+ */
+export const WELCOME_VERSION = 5;
+/** urn:uuid:<UUID v4> — один из форматов ext_agent_host_id, которые принимает OpenAI. */
+export const CHATGPT_HOST_ID_SHAPE = /^urn:uuid:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 export const WINDOW_SIZE = { width: 800, height: 240 };
 export const LAYOUT_VERSION = 2;
 export const WINDOW_MIN = { width: 320, height: 240 };
@@ -157,33 +163,6 @@ function isValidRect(value: unknown): value is Rect {
 
 const NOTE_MEMOS_MAX = 50;
 
-/** Промпт общего профиля — настройка systemPrompt: так остаётся и прежний переключатель «Как было». */
-function vocabularyField(raw: unknown): { vocabulary?: string[] } {
-  const terms = Array.isArray(raw) ? parseVocabulary(raw.filter((t): t is string => typeof t === 'string').join('\n')) : [];
-  return terms.length > 0 ? { vocabulary: terms } : {};
-}
-
-function sanitizeProfiles(raw: unknown, systemPrompt: string | undefined): SubjectProfile[] {
-  const list = Array.isArray(raw) ? raw : [];
-  const parsed: SubjectProfile[] = [];
-  for (const item of list) {
-    if (typeof item !== 'object' || item === null) continue;
-    const p = item as Record<string, unknown>;
-    if (typeof p.id !== 'string' || p.id === '' || parsed.some((known) => known.id === p.id)) continue;
-    parsed.push({
-      id: p.id,
-      name: typeof p.name === 'string' && p.name.trim() !== '' ? p.name.slice(0, MAX_PROFILE_NAME_LENGTH) : p.id,
-      prompt: typeof p.prompt === 'string' && p.prompt.trim() !== '' ? p.prompt.slice(0, MAX_SYSTEM_PROMPT_LENGTH) : DEFAULT_SYSTEM_PROMPT,
-      length: ANSWER_LENGTHS.includes(p.length as AnswerLength) ? (p.length as AnswerLength) : 'normal',
-      format: ANSWER_FORMATS.includes(p.format as AnswerFormat) ? (p.format as AnswerFormat) : 'auto',
-      ...vocabularyField(p.vocabulary),
-    });
-  }
-  const stored = parsed.find((p) => p.id === DEFAULT_PROFILE_ID);
-  const general: SubjectProfile = { id: DEFAULT_PROFILE_ID, name: stored?.name ?? 'Общий', prompt: systemPrompt ?? DEFAULT_SYSTEM_PROMPT, length: stored?.length ?? 'normal', format: stored?.format ?? 'auto', ...(stored?.vocabulary ? { vocabulary: stored.vocabulary } : {}) };
-  return [general, ...parsed.filter((p) => p.id !== DEFAULT_PROFILE_ID)].slice(0, MAX_PROFILES);
-}
-
 function nonNegative(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
 }
@@ -244,16 +223,15 @@ export function sanitizeSettings(raw: unknown): Settings {
     sttLanguage: isSttLanguage(source.sttLanguage) ? source.sttLanguage : DEFAULT_STT_LANGUAGE,
     sttProvider: isSttProvider(source.sttProvider) ? source.sttProvider : DEFAULT_STT_PROVIDER,
     whisperModel: whisperModel(source.whisperModel).id,
-    profiles: [],
-    activeProfileId: DEFAULT_PROFILE_ID,
-    autoHint: source.autoHint === true,
-    replicaCount: clampReplicaCount(source.replicaCount),
+    answerSource: isAnswerSource(source.answerSource) ? source.answerSource : DEFAULT_ANSWER_SOURCE,
+    answerInstructions: typeof source.answerInstructions === 'string' ? source.answerInstructions.slice(0, MAX_STORED_INSTRUCTIONS) : '',
+    vocabulary: Array.isArray(source.vocabulary) ? parseVocabulary(stringList(source.vocabulary).join('\n')) : [],
+    withScreen: source.withScreen === true,
     hotkeys: sanitizeHotkeyOverrides(source.hotkeys),
     arrowHotkeys: source.arrowHotkeys !== false,
     theme: THEMES.includes(source.theme as Theme) ? (source.theme as Theme) : 'dark',
     language: UI_LANGUAGES.includes(source.language as UiLanguage) ? (source.language as UiLanguage) : 'ru',
     wizardStep: typeof source.wizardStep === 'number' && Number.isInteger(source.wizardStep) ? Math.min(WIZARD_STEPS - 1, Math.max(0, source.wizardStep)) : 0,
-    mode: APP_MODES.includes(source.mode as AppMode) ? (source.mode as AppMode) : DEFAULT_APP_MODE,
     interview: sanitizeInterviewSettings(source.interview),
   };
   if (source.wizardStatus === 'skipped' || source.wizardStatus === 'done') settings.wizardStatus = source.wizardStatus;
@@ -264,12 +242,13 @@ export function sanitizeSettings(raw: unknown): Settings {
   if (typeof source.systemDeviceId === 'string') settings.systemDeviceId = source.systemDeviceId;
   if (typeof source.lastNotePath === 'string') settings.lastNotePath = source.lastNotePath;
   if (isValidRect(source.bounds)) settings.bounds = source.bounds;
-  if (typeof source.systemPrompt === 'string' && source.systemPrompt.trim() !== '') {
-    settings.systemPrompt = source.systemPrompt.slice(0, MAX_SYSTEM_PROMPT_LENGTH);
-  }
+  if (typeof source.profileNoteText === 'string' && source.profileNoteText.trim() !== '') settings.profileNoteText = source.profileNoteText;
+  if (source.profileNoteOpen === true) settings.profileNoteOpen = true;
+  if (isOpenAiModelId(source.openaiModel)) settings.openaiModel = source.openaiModel;
+  if (isOpenAiModelId(source.chatgptModel)) settings.chatgptModel = source.chatgptModel;
+  if (typeof source.chatgptHostId === 'string' && CHATGPT_HOST_ID_SHAPE.test(source.chatgptHostId)) settings.chatgptHostId = source.chatgptHostId;
+  if (source.chatgptNoticeShown === true) settings.chatgptNoticeShown = true;
   if (typeof source.layoutVersion === 'number') settings.layoutVersion = source.layoutVersion;
-  settings.profiles = sanitizeProfiles(source.profiles, settings.systemPrompt);
-  if (settings.profiles.some((p) => p.id === source.activeProfileId)) settings.activeProfileId = source.activeProfileId as string;
   return settings;
 }
 

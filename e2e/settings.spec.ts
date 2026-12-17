@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test, type ElectronApplication, type Page } from '@playwright/test';
@@ -67,7 +67,7 @@ test('настройки: пять разделов по §5.3, переход �
     await expect(id(`section-${name}`, settings), name).toBeVisible();
     await expect(id(`nav-${name}`, settings), name).toBeVisible();
   }
-  await expect(id('section-ai', settings)).toHaveText('ИИ');
+  await expect(id('section-ai', settings)).toHaveText('Ответы');
   await expect(id('section-hotkeys', settings)).toHaveText('Горячие клавиши');
   const top = (section: string) => settings.evaluate((name) => document.getElementById(name)!.getBoundingClientRect().top, `section-${section}`);
   const viewport = await settings.evaluate(() => innerHeight);
@@ -120,10 +120,10 @@ test.describe('хоткеи', () => {
     await open();
     expect(await call((s) => s.occupyAccelerator('CommandOrControl+Shift+F'))).toBe(true);
     const settings = await openSettings();
-    await id('hotkey-change-previous', settings).click();
+    await id('hotkey-change-scrollUp', settings).click();
     await settings.keyboard.press('Meta+Shift+KeyF');
-    await expect(id('hotkeys-busy', settings)).toContainText(strings.settings.hotkeyNames.previous);
-    await expect(id('hotkey-combo-previous', settings)).toHaveText('Cmd+Shift+F');
+    await expect(id('hotkeys-busy', settings)).toContainText(strings.settings.hotkeyNames.scrollUp);
+    await expect(id('hotkey-combo-scrollUp', settings)).toHaveText('Cmd+Shift+F');
     expect(await failures()).toEqual(['CommandOrControl+Shift+F']);
     await expect(page.locator('[data-testid=hotkey-warning]')).toBeVisible();
     // Остальные действия работают.
@@ -132,24 +132,24 @@ test.describe('хоткеи', () => {
     await id('hotkeys-reset-all', settings).click();
     await expect(id('hotkeys-saved', settings)).toBeVisible();
     expect(await failures()).toEqual([]);
-    expect(await hotkeyNames()).toContain(HOTKEYS.previous);
+    expect(await hotkeyNames()).toContain(HOTKEYS.scrollUp);
   });
 
   test('стрелки отключаются разом и возвращаются; Cmd+Shift+стрелки перестают занимать систему', async () => {
     await open();
     const settings = await openSettings();
-    const arrows = [HOTKEYS.previous, HOTKEYS.next, HOTKEYS.scrollUp, HOTKEYS.scrollDown];
+    const arrows = [HOTKEYS.scrollUp, HOTKEYS.scrollDown];
     for (const arrow of arrows) expect(await hotkeyNames()).toContain(arrow);
     await id('arrow-hotkeys', settings).click();
-    await expect.poll(hotkeyNames).not.toContain(HOTKEYS.previous);
+    await expect.poll(hotkeyNames).not.toContain(HOTKEYS.scrollUp);
     const off = await hotkeyNames();
     for (const arrow of arrows) expect(off).not.toContain(arrow);
     expect(off).toContain(HOTKEYS.toggle);
     expect(off).toContain(HOTKEYS.askText);
-    await expect(id('hotkey-change-previous', settings)).toBeDisabled();
+    await expect(id('hotkey-change-scrollUp', settings)).toBeDisabled();
     expect((await page.evaluate(() => window.api.getSettings())).arrowHotkeys).toBe(false);
     await id('arrow-hotkeys', settings).click();
-    await expect.poll(hotkeyNames).toContain(HOTKEYS.previous);
+    await expect.poll(hotkeyNames).toContain(HOTKEYS.scrollUp);
   });
 
   test('ввод: одни модификаторы и клавиша без Cmd/Alt не принимаются; Esc отменяет ввод и не закрывает настройки', async () => {
@@ -184,10 +184,10 @@ test('вид: тема и язык меняются сразу в обоих о�
   await expect.poll(() => page.evaluate(() => document.documentElement.dataset.theme)).toBe('dark');
 
   await id('language-en', settings).click();
-  await expect(id('section-ai', settings)).toHaveText('AI');
+  await expect(id('section-ai', settings)).toHaveText('Answers');
   await expect(id('section-hotkeys', settings)).toHaveText('Hotkeys');
   await expect(id('export-lesson')).toHaveText('Export');
-  await expect(id('tab-notes')).toHaveText('Notes');
+  await expect(id('tab-notes')).toHaveText('Notes / about me');
   expect((await page.evaluate(() => window.api.getSettings())).language).toBe('en');
   // Окно предупреждения и панель проверки тоже по-английски.
   await id('indicator').click();
@@ -204,7 +204,7 @@ test('вид: тема и язык меняются сразу в обоих о�
     expect(at === -1 ? '' : rest.slice(Math.max(0, at - 30), at + 30), name).toBe('');
   }
   await id('language-ru', settings).click();
-  await expect(id('section-ai', settings)).toHaveText('ИИ');
+  await expect(id('section-ai', settings)).toHaveText('Ответы');
   await expect(id('export-lesson')).toHaveText('Экспорт');
 });
 
@@ -230,14 +230,21 @@ test('меню значка отражает видимость окна, даж
 });
 
 test.describe('мастер первого запуска', () => {
-  test('четыре шага: ключи, разрешения, проверка звука, проверка невидимости; запоминает шаг, завершается', async () => {
+  test('четыре шага: откуда брать ответы, разрешения, проверка звука, проверка невидимости; запоминает шаг, завершается', async () => {
     await open({});
+    // Предупреждение версии 5 говорит про выбранный источник: у новой установки это подписка ChatGPT.
+    await expect(id('welcome-cloud')).toHaveText(strings.welcome.cloudChatgpt);
     await id('welcome-ok').click();
     await expect(id('wizard')).toBeVisible();
-    await expect(id('wizard-step')).toContainText('1 из 4');
-    await expect(id('wizard-key-anthropic')).toContainText(strings.wizard.keyNo);
+    await expect(id('wizard-step')).toContainText(`1 из 4: ${strings.wizard.steps[0]}`);
+    // Три варианта, ChatGPT первым и выбран; вход — прямо в мастере.
+    expect(await page.locator('[data-testid^="wizard-source-"]').evaluateAll((els) => els.map((el) => el.getAttribute('data-testid')))).toEqual(['wizard-source-chatgpt', 'wizard-source-anthropic', 'wizard-source-openai']);
+    await expect(id('wizard-source-chatgpt')).toBeChecked();
+    await expect(id('wizard-chatgpt-sign-in')).toBeVisible();
+    await id('wizard-source-anthropic').check();
+    await expect(id('wizard-key-answer')).toContainText(strings.wizard.keyNo);
     await page.evaluate((key) => window.api.saveApiKey(key), API_KEY);
-    await expect(id('wizard-key-anthropic')).toContainText(strings.wizard.keyOk);
+    await expect(id('wizard-key-answer')).toContainText(strings.wizard.keyOk);
     await id('wizard-next').click();
 
     await call((s) => s.setAudioPermissions({ microphone: 'not-determined', screen: 'denied' }));
@@ -266,6 +273,7 @@ test.describe('мастер первого запуска', () => {
     await id('wizard-check-run').click();
     await expect(id('wizard-check-result')).toHaveAttribute('data-status', 'unverified');
     await expect(id('wizard-instruction')).toContainText('своей программе созвона');
+    await expect(id('wizard-final')).toHaveText(strings.wizard.finalHint);
     await id('wizard-finish').click();
     await expect(id('wizard')).toHaveCount(0);
     expect((await page.evaluate(() => window.api.getSettings())).wizardStatus).toBe('done');
@@ -322,6 +330,79 @@ test('миграция: старый файл настроек читается,
   expect(saved.welcomeVersion).toBe(1);
 });
 
+const OLD_V3 = {
+  schemaVersion: 3,
+  welcomeVersion: WELCOME_VERSION,
+  wizardStatus: 'skipped',
+  systemPrompt: 'Отвечай коротко.',
+  profiles: [
+    { id: 'default', name: 'Общий', vocabulary: ['дробь'] },
+    { id: 'p1', name: 'Химия', prompt: 'Формулы словами.', vocabulary: ['моль', 'Дробь'] },
+  ],
+  activeProfileId: 'p1',
+  autoHint: true,
+  replicaCount: 8,
+  interview: { length: 'long', withScreen: true, autoAnswer: true, context: 'Собеседование в DERUFA', candidate: { name: 'Иван', skills: 'Go, SQL', experience: [{ company: 'DERUFA', role: 'Тимлид' }] } },
+  hotkeys: { previous: 'CommandOrControl+Shift+F', toggle: 'CommandOrControl+Alt+H' },
+};
+
+test('миграция 3→4: предметы склеены в «Как отвечать» и словарь, профиль — открытый конспект «Обо мне», он идёт в ответ; второй запуск файл не повторяет', async () => {
+  const anthropic = await startFakeAnthropic();
+  extraClose.push(() => anthropic.close());
+  await open({ ...OLD_V3, mode: 'interview' }, { apiBase: anthropic.url });
+  const current = await page.evaluate(() => window.api.getSettings());
+  expect(current.answerInstructions).toBe('— из предмета «Общий» —\nОтвечай коротко.\n\n— из предмета «Химия» —\nФормулы словами.');
+  expect(current.vocabulary).toBe('дробь\nмоль');
+  expect(current).toMatchObject({ withScreen: true, interview: { length: 'long', endPauseMs: 900 }, hotkeyOverrides: { toggle: 'CommandOrControl+Alt+H' } });
+  for (const gone of ['profiles', 'activeProfileId', 'systemPrompt', 'mode', 'autoHint']) expect(current, gone).not.toHaveProperty(gone);
+
+  const aboutMe = join(data, 'notes', 'Обо мне.md');
+  expect(readFileSync(aboutMe, 'utf8')).toBe('# Обо мне\n\nИмя: Иван\n\n## Опыт работы\n\n### DERUFA\n\nДолжность: Тимлид\n\n## Навыки\n\nGo, SQL\n\n## Контекст встречи\n\nСобеседование в DERUFA\n');
+  expect((await page.evaluate(() => window.api.notesState())).name).toBe('Обо мне.md');
+  await expect(id('startup-notice')).toHaveCount(0);
+
+  const settings = await openSettings();
+  await expect(id('answer-instructions', settings)).toHaveValue(current.answerInstructions);
+  await expect(id('vocabulary', settings)).toHaveValue('дробь\nмоль');
+  await expect(settings.locator('[data-testid^=profile-]')).toHaveCount(0);
+  await expect(id('settings-screen', settings)).toBeChecked();
+  await expect(id('length-long', settings)).toBeChecked();
+  await page.evaluate(() => window.api.closeSettings());
+
+  // Ответ на подставном сервере: текст профиля — в блоке конспекта, «Как отвечать» — в system.
+  expect(await page.evaluate((key) => window.api.saveApiKey(key), API_KEY)).toEqual({ ok: true });
+  anthropic.queue({ chunks: ['Я Иван, пишу на Go.'] });
+  await page.evaluate(() => window.api.interviewGenerate({ question: 'Расскажите о себе' }));
+  await expect.poll(() => anthropic.requests.length).toBe(1);
+  const body = JSON.stringify(anthropic.requests[0]?.body);
+  expect(body).toMatch(/<notes>\\n# Обо мне[^]*Go, SQL[^]*<\/notes>/);
+  expect(body).toContain('<user_instructions>\\n— из предмета «Общий» —');
+
+  await app.close();
+  ({ app, page } = await launch(data, { apiBase: anthropic.url }));
+  await settled(app);
+  expect(readdirSync(join(data, 'notes'))).toEqual(['Обо мне.md']);
+  expect(JSON.parse(readFileSync(join(data, 'config.json'), 'utf8'))).not.toHaveProperty('profileNoteText');
+  expect((await page.evaluate(() => window.api.notesState())).name).toBe('Обо мне.md');
+});
+
+test('миграция 3→4 из урока с открытым конспектом: «Обо мне» в недавних, открытый не меняется, одно уведомление; занятое имя — «Обо мне (2)»', async () => {
+  const plan = join(realpathSync(scratch), 'plan.md');
+  writeFileSync(plan, '# План\n');
+  data = freshDataDir({ ...OLD_V3, mode: 'lesson', lastNotePath: plan, recentNotes: [plan] });
+  mkdirSync(join(data, 'notes'));
+  writeFileSync(join(data, 'notes', 'Обо мне.md'), 'чужое');
+  ({ app, page } = await launch(data));
+  await settled(app);
+  expect((await page.evaluate(() => window.api.notesState())).name).toBe('plan.md');
+  const recent = await page.evaluate(() => window.api.notesRecent());
+  expect(recent.map((r) => r.name)).toEqual(['Обо мне (2).md', 'plan.md']);
+  expect(readFileSync(join(data, 'notes', 'Обо мне.md'), 'utf8')).toBe('чужое');
+  await expect(id('startup-notice')).toHaveAttribute('data-notice', 'profile-note');
+  await expect(id('startup-notice')).toContainText(strings.startupNotice['profile-note']);
+  expect(await page.evaluate(() => window.api.takeStartupNotice())).toBeNull();
+});
+
 test('повреждённый ключ не показывается как сохранённый: в настройках сказано, что его нужно вписать заново', async () => {
   data = freshDataDir();
   writeFileSync(join(data, 'api-key.enc'), Buffer.from('это не зашифрованный ключ'));
@@ -375,7 +456,7 @@ async function startLesson(): Promise<{ anthropic: FakeAnthropic }> {
 const inject = (speaker: 'teacher' | 'student', text: string, eventId: string) =>
   app.evaluate((_e, e) => (globalThis as never as { __lpTest: { injectFinal(x: unknown): void } }).__lpTest.injectFinal({ ...e, ts: Date.now() }), { id: eventId, speaker, text });
 
-test('урок целиком: запуск, конспект, сеанс, вопрос ученика, подсказка на тестовом API, экспорт в файл', async () => {
+test('урок целиком: запуск, конспект, сеанс, реплика собеседника, ответ на тестовом API, экспорт в файл', async () => {
   const { anthropic } = await startLesson();
   anthropic.queue({ chunks: ['Умножить ', 'на обратную дробь.'] });
   const notes = join(scratch, 'fractions.md');
@@ -389,7 +470,7 @@ test('урок целиком: запуск, конспект, сеанс, во�
   await inject('teacher', 'Сегодня делим дроби.', 'e1');
   await inject('student', 'Как делить дроби?', 'e2');
   await id('ask').click();
-  await expect(id('answer-text')).toContainText('Умножить на обратную дробь.');
+  await expect(id('interview-reply')).toContainText('Умножить на обратную дробь.');
   expect(JSON.stringify(anthropic.requests[0]?.body)).toContain('Деление дробей');
   await page.evaluate(() => window.api.sessionStop());
   await expect(id('session-strip')).toHaveCount(0);
@@ -402,9 +483,10 @@ test('урок целиком: запуск, конспект, сеанс, во�
   const files = readdirSync(out);
   expect(files).toHaveLength(1);
   const text = readFileSync(join(out, files[0]!), 'utf8');
-  expect(text).toMatch(/- \*\*\[\d\d:\d\d:\d\d\] Преподаватель:\*\* Сегодня делим дроби\./);
-  expect(text).toMatch(/- \*\*\[\d\d:\d\d:\d\d\] Ученик:\*\* Как делить дроби\?/);
-  expect(text).toMatch(/### \[\d\d:\d\d:\d\d\] Подсказка · вопрос ученика/);
+  expect(text).toMatch(/- \*\*\[\d\d:\d\d:\d\d\] Я:\*\* Сегодня делим дроби\./);
+  expect(text).toMatch(/- \*\*\[\d\d:\d\d:\d\d\] Собеседник:\*\* Как делить дроби\?/);
+  expect(text).toMatch(/### \[\d\d:\d\d:\d\d\] Ответ\n/);
+  expect(text).toContain('> Как делить дроби?');
   expect(text).toContain('Умножить на обратную дробь.');
   expect(text).toContain('Конспект: fractions.md');
 });
@@ -439,12 +521,11 @@ test('экспорт: ошибка записи не теряет урок; па
   await expect(id('export-dir-reset', settings)).toHaveCount(0);
 });
 
-test('экспорт хранит весь урок, а не только последние 30 минут, и переживает «Очистить чат»', async () => {
+test('экспорт хранит весь урок, а не только последние 30 минут', async () => {
   await startLesson();
   const old = Date.now() - 50 * 60_000;
   await app.evaluate((_e, ts) => (globalThis as never as { __lpTest: { injectFinal(x: unknown): void } }).__lpTest.injectFinal({ id: 'old', speaker: 'teacher', text: 'Давняя реплика.', ts }), old);
   await inject('student', 'Свежая реплика.', 'new');
-  await page.evaluate(() => window.api.hintEndSession());
   const out = join(scratch, 'whole');
   await page.evaluate((dir) => window.api.setSettings({ exportDir: dir }), out);
   const result = await page.evaluate(() => window.api.exportLesson());
@@ -454,12 +535,12 @@ test('экспорт хранит весь урок, а не только пос
   expect(text.indexOf('Давняя реплика.')).toBeLessThan(text.indexOf('Свежая реплика.'));
 });
 
-test('«Данные»: очистка истории стирает расшифровку, подсказки и накопленное для экспорта; с подтверждением', async () => {
+test('«Данные»: очистка истории стирает расшифровку, ответы и накопленное для экспорта; с подтверждением', async () => {
   const { anthropic } = await startLesson();
   anthropic.queue({ chunks: ['Ответ.'] });
   await inject('student', 'Что такое дробь?', 'q1');
-  await page.evaluate(() => window.api.hintRequest({ question: 'Свой вопрос' }));
-  await expect(id('answer-text')).toContainText('Ответ.');
+  await page.evaluate(() => window.api.interviewGenerate({ question: 'Свой вопрос' }));
+  await expect(id('interview-reply')).toContainText('Ответ.');
   const settings = await openSettings();
   await id('nav-data', settings).click();
   await id('clear-history', settings).click();
@@ -470,11 +551,10 @@ test('«Данные»: очистка истории стирает расши�
   await id('clear-history-confirm', settings).click();
   await expect(id('history-cleared', settings)).toBeVisible();
   expect(await call((s) => s.transcript().length)).toBe(0);
-  expect(await call((s) => s.hintHistory().length)).toBe(0);
-  // Данные прошлого ученика не должны оставаться и на экране: лента и ответ в оверлее пусты.
+  expect(await call((s) => s.interviewState().answer)).toBeNull();
+  // Данные прошлого собеседника не должны оставаться и на экране: лента и ответ в оверлее пусты.
   await expect(id('transcript-line')).toHaveCount(0);
-  await expect(id('answer-text')).toHaveCount(0);
-  await expect(id('answer-question')).toHaveCount(0);
+  await expect(id('interview-reply')).toHaveText(strings.interview.replyEmpty);
   await id('export-now', settings).click();
   await expect(id('export-result', settings)).toHaveAttribute('data-ok', 'false');
   await expect(id('export-result', settings)).toContainText(strings.settings.exportErrors.empty);

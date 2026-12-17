@@ -7,7 +7,15 @@ export interface ModelOption {
   /** Самое низкое значение thinking, которое принимает модель. Нет поля — думание не отключается, значение не отправляется. */
   thinking?: { type: 'disabled' | 'between_tools' };
   /** Доллары за миллион токенов. Запись в кэш на 5 минут — 1,25 × ввод; чтение — по справочнику Claude API. */
-  price: { input: number; output: number; cacheWrite: number; cacheRead: number };
+  price: ModelPrice;
+}
+
+/** Доллары за миллион токенов. */
+export interface ModelPrice {
+  input: number;
+  output: number;
+  cacheWrite: number;
+  cacheRead: number;
 }
 
 export const MODELS: readonly ModelOption[] = [
@@ -24,56 +32,61 @@ export function isKnownModel(id: unknown): id is string {
   return MODELS.some((m) => m.id === id);
 }
 
-/** Просьба пользователя «ответы более приближенно к человеческому»: живая речь вместо пунктов §6.3 ТЗ. Требование истории 36 то же: подсказка, а не реплика, и честность о неуверенности. */
-export const DEFAULT_SYSTEM_PROMPT =
-  'Ты опытный коллега преподавателя: сидишь рядом на живом онлайн-уроке и подсказываешь вполголоса. Тебе дают свежую расшифровку речи (вопросы учеников), конспект урока и иногда скриншот экрана.\n\n' +
-  'Говори как живой человек: простыми словами, обычными фразами, сразу по делу. Начинай с сути, без вступлений, похвалы вопросу и канцелярита. Обычно хватает двух–четырёх коротких фраз и одного простого примера, если он помогает. Список и заголовки только там, где правда идут шаги или варианты. Пиши на языке урока, чтобы можно было прочитать за 10 секунд.\n\n' +
-  'В расшифровке нет знаков препинания и бывают ошибки распознавания: понимай по смыслу, а если вопрос неясен, скажи, как ты его понял.\n\n' +
-  'Это подсказка самому преподавателю, а не готовая реплика для учеников. Если не уверен в ответе, прямо так и скажи, ничего не выдумывай.';
-
-/** Вопрос при пустом поле, когда и вопроса ученика нет: разбирается снимок. */
-export const SCREEN_DEFAULT_QUESTION = 'Разбери, что на экране: укажи ошибку или предложи объяснение.';
-
 export type AnswerLength = 'short' | 'normal' | 'long';
-export type AnswerFormat = 'auto' | 'bullets' | 'steps' | 'paragraph';
 export const ANSWER_LENGTHS: readonly AnswerLength[] = ['short', 'normal', 'long'];
-export const ANSWER_FORMATS: readonly AnswerFormat[] = ['auto', 'bullets', 'steps', 'paragraph'];
 
-/** Профиль предмета. Первый в списке — общий, его промпт хранится в настройке systemPrompt. */
-export interface SubjectProfile {
-  id: string;
-  name: string;
-  prompt: string;
-  length: AnswerLength;
-  format: AnswerFormat;
-  /** Термины, которые распознавание речи должно узнавать. */
-  vocabulary?: string[];
-}
+// OpenAI по ключу. Список моделей приходит с GET /v1/models; здесь только порядок выбора и цены.
 
-export const DEFAULT_PROFILE_ID = 'default';
-export const MAX_PROFILES = 20;
-export const MAX_PROFILE_NAME_LENGTH = 60;
+/** По умолчанию — первая из этих, что есть в списке аккаунта: быстрые и дешёвые впереди, ответ нужен за секунды. */
+export const RECOMMENDED_OPENAI_MODELS: readonly string[] = ['gpt-6-luna', 'gpt-6.1-terra', 'gpt-6.2-sol', 'gpt-5.4-mini'];
 
-const LENGTH_TOKENS: Record<AnswerLength, number> = { short: 400, normal: MAX_TOKENS, long: 1600 };
-const FORMAT_RULES: Record<Exclude<AnswerFormat, 'auto'>, string> = {
-  bullets: 'Формат ответа: короткий маркированный список.',
-  steps: 'Формат ответа: нумерованные шаги, каждый шаг в одну строку.',
-  paragraph: 'Формат ответа: один связный абзац без списков.',
+// Стандартный тариф, текст, короткий контекст (≤272K), доллары за 1M токенов.
+// Источник: https://developers.openai.com/api/docs/pricing (сверено 2026-12-15).
+// Запись в кэш у OpenAI отдельно не стоит: cacheWrite = input. Нет цены кэша на странице — cacheRead = input.
+const price = (input: number, cached: number | null, output: number): ModelPrice => ({ input, output, cacheWrite: input, cacheRead: cached ?? input });
+export const OPENAI_PRICES: Record<string, ModelPrice> = {
+  'gpt-6.3-astra': price(8, 0.4, 40),
+  'gpt-6.2-astra': price(8, 0.4, 40),
+  'gpt-6-astra': price(10, 1, 50),
+  'gpt-6.2-sol': price(2, 0.1, 10),
+  'gpt-6.1-sol': price(2, 0.1, 10),
+  'gpt-6-sol': price(2, 0.2, 10),
+  'gpt-6.1-terra': price(1, 0.05, 5),
+  'gpt-6-luna': price(0.1, 0.01, 0.5),
+  'gpt-5.6-sol': price(5, 0.5, 30),
+  'gpt-5.6-terra': price(2, 0.2, 12),
+  'gpt-5.6-luna': price(0.2, 0.02, 1.2),
+  'gpt-5.5': price(5, 0.5, 30),
+  'gpt-5.5-pro': price(30, null, 180),
+  'gpt-5.4': price(2.5, 0.25, 15),
+  'gpt-5.4-pro': price(30, null, 180),
+  'gpt-5.4-mini': price(0.75, 0.075, 4.5),
+  'gpt-5.4-nano': price(0.2, 0.02, 1.25),
+  'gpt-5.2': price(1.75, 0.175, 14),
+  'gpt-5.2-pro': price(21, null, 168),
+  'gpt-5.1': price(1.25, 0.125, 10),
+  'gpt-4.1': price(2, 0.5, 8),
+  'gpt-4.1-mini': price(0.4, 0.1, 1.6),
+  'gpt-4o': price(2.5, 1.25, 10),
+  'gpt-4o-mini': price(0.15, 0.075, 0.6),
 };
 
-export function maxTokensFor(length: AnswerLength): number {
-  return LENGTH_TOKENS[length];
+// Не текстовые ответы: звук, речь, картинки, поиск, эмбеддинги, модерация.
+const NOT_ANSWER = /(audio|realtime|transcribe|tts|image|embedding|search|moderation)/;
+
+/** Фильтр списка /v1/models: модели, которые пишут текстовый ответ. */
+export function isOpenAiAnswerModel(id: string): boolean {
+  return (id.startsWith('gpt-') || /^o\d/.test(id)) && !NOT_ANSWER.test(id);
 }
 
-/** Детерминированно: текст входит в кэшируемую часть запроса. */
-export function composeSystemPrompt(profile: SubjectProfile): string {
-  return profile.format === 'auto' ? profile.prompt : `${profile.prompt}\n\n${FORMAT_RULES[profile.format]}`;
+/** Цена модели любого поставщика; undefined — стоимость не считается. */
+export function modelPrice(id: string): ModelPrice | undefined {
+  return MODELS.find((m) => m.id === id)?.price ?? (Object.hasOwn(OPENAI_PRICES, id) ? OPENAI_PRICES[id] : undefined);
 }
 
-export const DEFAULT_REPLICA_COUNT = 8;
-export const MAX_REPLICA_COUNT = 50;
-
-export function clampReplicaCount(value: unknown): number {
-  if (typeof value !== 'number' || !Number.isFinite(value)) return DEFAULT_REPLICA_COUNT;
-  return Math.min(MAX_REPLICA_COUNT, Math.max(0, Math.round(value)));
+/** Имя модели в настройках и выборе: у OpenAI — сам идентификатор. */
+export const MAX_OPENAI_MODEL_LENGTH = 100;
+const OPENAI_MODEL_SHAPE = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
+export function isOpenAiModelId(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= MAX_OPENAI_MODEL_LENGTH && OPENAI_MODEL_SHAPE.test(value);
 }

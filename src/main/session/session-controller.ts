@@ -13,7 +13,6 @@ export interface SessionDeps {
   /** Глобальный Esc: занят, только пока раскрытый ответ на экране и окно может быть без фокуса. */
   setEscape(on: boolean): void;
   onChange(state: SessionState): void;
-  autoHintLimitReached?(): boolean;
 }
 
 export interface SessionController {
@@ -26,7 +25,6 @@ export interface SessionController {
   /** Запрошен ответ: раскрывается под полоской. */
   answerStarted(): void;
   syncEscape(): void;
-  notify(): void;
   state(): SessionState;
 }
 
@@ -37,7 +35,7 @@ export function createSessionController(deps: SessionDeps): SessionController {
   let preview = false;
   let escape = false;
 
-  const state = (): SessionState => ({ active, compact, answerOpen, autoHintLimitReached: deps.autoHintLimitReached?.() ?? false });
+  const state = (): SessionState => ({ active, compact, answerOpen });
   const notify = () => deps.onChange(state());
 
   const syncEscape = () => {
@@ -121,7 +119,6 @@ export function createSessionController(deps: SessionDeps): SessionController {
       notify();
     },
     syncEscape,
-    notify,
     state,
   };
 }

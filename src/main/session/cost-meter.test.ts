@@ -44,4 +44,11 @@ describe('счётчик расходов', () => {
     expect(meter.state()).toMatchObject({ speechSeconds: 1200 });
     expect(meter.state().speechUsd).toBeCloseTo(0.045, 6);
   });
+
+  it('модель OpenAI считается по своей цене: gpt-4o 2,50 ввод, 1,25 кэш, 10 вывод за миллион', () => {
+    const meter = createCostMeter();
+    meter.addUsage('gpt-4o', { inputTokens: 1_000_000, cacheWriteTokens: 0, cacheReadTokens: 1_000_000, outputTokens: 1_000_000 });
+    expect(meter.state().llmUsd).toBeCloseTo(2.5 + 1.25 + 10, 8);
+    expect(meter.state().unpriced).toBe(false);
+  });
 });

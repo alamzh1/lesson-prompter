@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { AudioSource } from '../shared/audio';
 import { DEFAULT_STT_PROVIDER, sttIsLocal, type SttProviderName, type SttSourceState, type SttState } from '../shared/stt';
 import { ListenControls } from './AudioControl';
+import { requestInterview } from './InterviewPanel';
 import { transcriptEmptyText } from './status-line';
 import { useAppStore } from './store';
 import { strings, sttErrorText, sttNoKeyText } from './strings';
@@ -50,7 +51,7 @@ function Notices({ stt }: { stt: SttState | null }) {
   );
 }
 
-/** Вкладка «Подсказки»: что слушаем и что услышали. Свёрнуто — последние 5 реплик в одну строку. */
+/** Лента разговора: что слушаем и что услышали, «Я» и «Собеседник». Свёрнуто — последние 5 реплик. У реплики собеседника — «Ответить на это». */
 export function TranscriptPanel() {
   const lines = useAppStore((s) => s.transcript);
   const stt = useAppStore((s) => s.stt);
@@ -90,6 +91,14 @@ export function TranscriptPanel() {
           {shown.map((line) => (
             <li className={`transcript-line${line.final ? '' : ' transcript-line-partial'}`} key={line.id} data-testid="transcript-line" data-final={line.final} data-speaker={line.speaker}>
               <time className="transcript-time">{formatLineTime(line.ts)}</time> <span className={`transcript-speaker transcript-speaker-${line.speaker}`}>{strings.audio.source[line.speaker]}:</span> <span className="transcript-text">{line.text}</span>
+              {line.final && line.speaker === 'student' && (
+                <>
+                  {' '}
+                  <button className="button-link transcript-answer" data-testid="transcript-answer-this" onClick={() => void requestInterview({ question: line.text })}>
+                    {strings.interview.answerThis}
+                  </button>
+                </>
+              )}
             </li>
           ))}
         </ol>

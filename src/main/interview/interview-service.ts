@@ -1,28 +1,29 @@
-// Генерация ответа собеседования. Отдельно от hint-service: режим урока не меняется ни строкой.
+// Ответ сеанса: готовая фраза от первого лица и опоры. Только по нажатию — сама программа не отвечает (R04, ADR 0011).
 // Один активный запрос; новый отменяет старый, куски отменённого отбрасываются по answerId.
 
-import { AUTO_ANSWER_MAX_AGE_MS, AUTO_ANSWER_SESSION_LIMIT, longerLength, MIN_QUESTION_WORDS, shorterLength, type AppMode, type InterviewSettings } from '../../shared/interview';
+import { longerLength, parseAnswer, shorterLength, type InterviewSettings } from '../../shared/interview';
 import { checkReply } from '../../shared/interview-quality';
-import type { HintErrorCode, InterviewAnswer, InterviewChunk, InterviewGenerateRequest, InterviewGenerateResult, InterviewOrigin, InterviewPhase, InterviewRole, InterviewState, InterviewTimings, InterviewUtterance } from '../../shared/ipc';
+import type { HintErrorCode, InterviewAnswer, ScreenSkipReason, InterviewChunk, InterviewGenerateRequest, InterviewGenerateResult, InterviewOrigin, InterviewPhase, InterviewState, InterviewTimings, InterviewUtterance } from '../../shared/ipc';
 import type { AnswerLength } from '../../shared/llm';
-import { isIncompleteUtterance, normalizeQuestion } from '../../shared/question';
-import { LlmError, type LlmProvider, type LlmRequest, type LlmUsage } from '../hints/llm-provider';
+import { LlmError, type LlmRequest, type LlmUsage } from '../hints/llm-provider';
+import type { AnswerRouter } from '../answer-router';
+import { ScreenError } from '../screen-service';
 import { journal } from '../journal';
 import type { CompletedUtterance, DialogueManager } from './dialogue-manager';
-import { buildInterviewRequest } from './interview-context';
+import { buildInterviewRequest, ROLE_LABEL } from './interview-context';
 
 export interface InterviewDeps {
-  provider: LlmProvider;
-  getApiKey(): string | null;
+  /** Источник ответа: провайдер, учётка и модель выбираются перед каждым запросом. */
+  router: AnswerRouter;
+  /** Часы в эпохе Date.now: замеры задержек и время ответа для экспорта. */
   now(): number;
-  settings(): { mode: AppMode; interview: InterviewSettings; model: string };
+  /** instructions — «Как отвечать» пользователя; пусто — только встроенный промпт. withScreen — снимок к ответу по нажатию. */
+  settings(): { interview: InterviewSettings; withScreen: boolean; instructions: string };
   notesExcerpt(): string | null;
-  /** Закрыто ли предупреждение о передаче данных: до этого в Anthropic ничего не уходит. */
+  /** Закрыто ли предупреждение о передаче данных: до этого наружу ничего не уходит. */
   warningSeen(): boolean;
   /** Снимок основного монитора; бросает при отказе или сбое. */
   capture?(): Promise<{ jpegBase64: string }>;
-  /** Идёт прослушивание: без него автоответа нет. */
-  listening(): boolean;
   dialogue: DialogueManager;
   onUsage?(model: string, usage: LlmUsage): void;
   writeClipboard(text: string): void;
@@ -33,10 +34,8 @@ export interface InterviewService {
   state(): InterviewState;
   generate(req: InterviewGenerateRequest): InterviewGenerateResult;
   cancel(): void;
-  /** false — копировать нечего. */
+  /** Фраза без опор — то, что говорят вслух. false — копировать нечего. */
   copy(): boolean;
-  /** Ручной выбор говорящего: через менеджер диалога, он же пересчитывает последний вопрос. */
-  setRole(id: string, role: InterviewRole): boolean;
   reset(): void;
   dispose(): void;
 }
@@ -47,12 +46,10 @@ const TIMINGS_KEPT = 50;
 type DialogueTimings = Pick<InterviewTimings, 'endDetectMs' | 'sttMs' | 'classifyMs'>;
 const NO_DIALOGUE_TIMINGS: DialogueTimings = { endDetectMs: null, sttMs: null, classifyMs: null };
 
-/** Всё, что нужно, чтобы перегенерировать тот же ответ: «Короче/Подробнее» берут ту же историю, а не новую. */
+/** Всё, что нужно, чтобы перегенерировать тот же ответ: «Короче/Подробнее» берут тот же разговор, а не новый. */
 interface Plan {
   question: string;
   questionId: string | null;
-  /** Реплики, из которых сложен вопрос: прерванный вопрос и его продолжение. */
-  parts: string[];
   timings: DialogueTimings;
   history: InterviewUtterance[];
   earlier: { question: string; text: string }[];
@@ -60,22 +57,14 @@ interface Plan {
   origin: InterviewOrigin;
 }
 
-const words = (text: string) => text.split(/\s+/).filter((w) => /[\p{L}\d]/u.test(w)).length;
-
 export function createInterviewService(deps: InterviewDeps): InterviewService {
   const { dialogue } = deps;
   let answer: InterviewAnswer | null = null;
-  let active: { answerId: string; controller: AbortController; origin: InterviewOrigin } | null = null;
+  let active: { answerId: string; controller: AbortController } | null = null;
   let lastPlan: Plan | null = null;
   let earlier: { question: string; text: string }[] = [];
   let nextId = 1;
-  // Защита автоответа от повторов: id реплики и нормализованный текст.
-  let seenIds = new Set<string>();
-  let seenTexts = new Set<string>();
-  let autoFired = 0;
   const timings = new Map<string, DialogueTimings>();
-  // Автоответ, прерванный продолжением речи интервьюера: после конца продолжения отвечаем на «вопрос + продолжение».
-  let interrupted: { question: string; ids: string[] } | null = null;
 
   const phase = (): InterviewPhase => {
     if (active) return 'generating';
@@ -90,7 +79,6 @@ export function createInterviewService(deps: InterviewDeps): InterviewService {
     question: dialogue.lastQuestion(),
     pending: dialogue.pending(),
     answer: answer ? { ...answer, unsupportedNumbers: [...answer.unsupportedNumbers], timings: { ...answer.timings } } : null,
-    autoLimitReached: autoFired >= AUTO_ANSWER_SESSION_LIMIT,
     history: dialogue.history().slice(-STATE_HISTORY),
   });
   const emit = () => deps.events.state(state());
@@ -106,42 +94,52 @@ export function createInterviewService(deps: InterviewDeps): InterviewService {
   const fail = (target: InterviewAnswer, code: HintErrorCode) => {
     target.status = 'error';
     target.error = code;
-    // Только код: вопрос, ответ и профиль в журнал не идут.
+    // Только код: вопрос, ответ и конспект в журнал не идут.
     journal.warn('interview', code);
   };
 
-  const sourcesOf = (plan: Plan, s: InterviewSettings, notes: string | null): string =>
-    [s.context, notes ?? '', ...plan.history.map((u) => u.text), ...plan.earlier.flatMap((a) => [a.question, a.text])].join('\n');
+  /** Всё, что видела модель: числа в ответе сверяются с этим. */
+  const sourcesOf = (plan: Plan, notes: string | null): string =>
+    [notes ?? '', ...plan.history.map((u) => `${ROLE_LABEL[u.role]}: ${u.text}`), ...plan.earlier.flatMap((a) => [a.question, a.text])].join('\n');
 
   async function run(plan: Plan, first: InterviewAnswer, wantScreen: boolean, controller: AbortController, startedAt: number): Promise<void> {
     const { signal } = controller;
     let current = first;
     try {
-      const apiKey = deps.getApiKey();
-      if (!apiKey) throw new LlmError('no-key');
+      // Источник выбирается до снимка: без учётки экран не снимается и запрос не уходит.
+      const { provider, cred, model, source } = await deps.router.resolve(signal);
+      if (signal.aborted) return;
       // Снимок живёт только в этой функции: в истории его нет, в чужой запрос ему не попасть.
       let imageJpegBase64: string | undefined;
+      const skipScreen = (reason: ScreenSkipReason) => {
+        current.withScreen = false;
+        current.screenSkipped = reason;
+        journal.warn('screen', reason);
+      };
       if (wantScreen && deps.capture) {
         try {
           imageJpegBase64 = (await deps.capture()).jpegBase64;
           current.withScreen = true;
-        } catch {
-          // Сбой снимка не мешает ответу: он идёт без картинки, withScreen остаётся ложью.
+        } catch (error) {
+          // Сбой снимка не мешает ответу: он идёт без картинки, а под ответом пометка (R12.8).
+          skipScreen(error instanceof ScreenError ? error.code : 'screen-failed');
         }
         if (signal.aborted) return;
       }
       const s = deps.settings();
       let notes: string | null;
       try {
-        notes = s.interview.useNotes ? deps.notesExcerpt() : null;
+        notes = deps.notesExcerpt();
       } catch {
         throw new LlmError('context-failed');
       }
-      const input = { apiKey, model: s.model, settings: s.interview, notesExcerpt: notes, history: plan.history, earlierAnswers: plan.earlier, question: plan.question, length: plan.length, ...(imageJpegBase64 ? { imageJpegBase64 } : {}) };
-      const onUsage = (usage: LlmUsage) => deps.onUsage?.(s.model, usage);
-      const attempt = async (target: InterviewAnswer, request: LlmRequest, maxTokens: number) =>
-        deps.provider.stream(
+      const input = { model, instructions: s.instructions, notesExcerpt: notes, history: plan.history, earlierAnswers: plan.earlier, question: plan.question, length: plan.length, ...(imageJpegBase64 ? { imageJpegBase64 } : {}) };
+      // Подписка платится лимитом, а не деньгами: стоимость по ней не считается.
+      const onUsage = source === 'chatgpt' ? undefined : (usage: LlmUsage) => deps.onUsage?.(model, usage);
+      const stream = (target: InterviewAnswer, request: LlmRequest, maxTokens: number) =>
+        provider.stream(
           { ...request, maxTokens },
+          cred,
           signal,
           (text) => {
             if (signal.aborted || active?.answerId !== target.answerId) return;
@@ -151,6 +149,19 @@ export function createInterviewService(deps: InterviewDeps): InterviewService {
           },
           onUsage,
         );
+      /** Модель не приняла картинку: тот же запрос без неё, ответ помечен «без снимка». */
+      const attempt = async (target: InterviewAnswer, request: LlmRequest, maxTokens: number) => {
+        const result = await stream(target, request, maxTokens);
+        if (!result.imageRejected) return result;
+        if (!request.messages.some((m) => m.imageJpegBase64 !== undefined)) throw new LlmError('bad-request');
+        imageJpegBase64 = undefined;
+        input.imageJpegBase64 = undefined;
+        skipScreen('image-rejected');
+        const plain = { ...request, messages: request.messages.map(({ imageJpegBase64: _drop, ...m }) => m) };
+        const retry = await stream(target, plain, maxTokens);
+        if (retry.imageRejected) throw new LlmError('bad-request');
+        return retry;
+      };
       /** Повтор под новым id: окно начинает текст заново, куски прежней попытки к нему не прилипнут. */
       const renew = () => {
         const retry: InterviewAnswer = { ...current, answerId: `a${nextId++}`, text: '', timings: { ...current.timings, firstTokenMs: null } };
@@ -173,23 +184,27 @@ export function createInterviewService(deps: InterviewDeps): InterviewService {
       };
       let truncated = await complete(buildInterviewRequest(input));
       if (truncated === null) return;
-      const sources = sourcesOf(plan, s.interview, notes);
-      let check = checkReply(current.text, plan.question, s.interview.candidate, sources);
+      const sources = sourcesOf(plan, notes);
+      let check = checkReply(current.text, plan.question, sources);
       if (check.meta && !check.insufficient) {
-        // Комментарий вместо реплики: один повтор с напоминанием, как при обрезке. Второй комментарий остаётся с пометкой.
+        // Комментарий вместо фразы: один повтор с напоминанием, как при обрезке. Второй комментарий остаётся с пометкой.
         renew();
         truncated = await complete(buildInterviewRequest({ ...input, metaRetry: true }));
         if (truncated === null) return;
-        check = checkReply(current.text, plan.question, s.interview.candidate, sources);
+        check = checkReply(current.text, plan.question, sources);
       }
       if (check.text === '' && !check.insufficient) throw new LlmError('empty-response');
-      Object.assign(current, { text: check.text, insufficient: check.insufficient, meta: check.meta, missingCompany: check.missingCompany, unsupportedNumbers: check.unsupportedNumbers, truncated, status: 'done' as const });
+      Object.assign(current, { text: check.text, insufficient: check.insufficient, meta: check.meta, unsupportedNumbers: check.unsupportedNumbers, truncated, status: 'done' as const });
       current.timings.totalMs = deps.now() - startedAt;
-      // Комментарий — не реплика кандидата: в следующие запросы как прежний ответ он не идёт.
-      if (check.text !== '' && !check.meta) earlier.push({ question: plan.question, text: check.text });
+      // Комментарий — не фраза человека: в следующие запросы как прежний ответ он не идёт. Опоры не говорились вслух.
+      const { phrase } = parseAnswer(check.text);
+      if (phrase !== '' && !check.meta) earlier.push({ question: plan.question, text: phrase });
     } catch (error) {
       if (signal.aborted) return;
-      fail(current, error instanceof LlmError ? error.code : 'server');
+      const code = error instanceof LlmError ? error.code : 'server';
+      // 401 по подписке: токен сбрасывается, следующий запрос его обновит.
+      if (code === 'signed-out') deps.router.onAuthFailure('chatgpt');
+      fail(current, code);
       current.timings.totalMs = deps.now() - startedAt;
     }
     if (active?.controller === controller) active = null;
@@ -209,97 +224,58 @@ export function createInterviewService(deps: InterviewDeps): InterviewService {
       status: 'streaming',
       insufficient: false,
       meta: false,
-      missingCompany: null,
       unsupportedNumbers: [],
       truncated: false,
       withScreen: false,
       timings: { ...plan.timings, firstTokenMs: null, totalMs: null },
+      startedAt,
     };
     answer = next;
     lastPlan = plan;
     const controller = new AbortController();
-    active = { answerId: next.answerId, controller, origin: plan.origin };
+    active = { answerId: next.answerId, controller };
     emit();
     void run(plan, next, wantScreen, controller, startedAt);
     return next.answerId;
   };
 
-  /** История — без самого вопроса: он идёт отдельным тегом. `alsoIn` — реплики, уже вошедшие в вопрос (прерванный вопрос перед продолжением). */
-  const planFor = (question: string, utterance: InterviewUtterance | null, length: AnswerLength, origin: InterviewOrigin, alsoIn: string[] = []): Plan => ({
+  /** Разговор — без самого вопроса: он идёт отдельным тегом. */
+  const planFor = (question: string, utterance: InterviewUtterance | null, length: AnswerLength): Plan => ({
     question,
     questionId: utterance?.id ?? null,
-    parts: [...alsoIn, ...(utterance ? [utterance.id] : [])],
     timings: (utterance && timings.get(utterance.id)) ?? NO_DIALOGUE_TIMINGS,
-    history: dialogue.history().filter((u) => u.id !== utterance?.id && !alsoIn.includes(u.id)),
+    history: dialogue.history().filter((u) => u.id !== utterance?.id),
     earlier: [...earlier],
     length,
-    origin,
+    origin: 'manual',
   });
 
+  // Законченная реплика только запоминает замеры: ответ на неё будет, когда нажмут.
   const onComplete = ({ utterance, timings: measured }: CompletedUtterance) => {
     timings.set(utterance.id, measured);
     if (timings.size > TIMINGS_KEPT) timings.delete(timings.keys().next().value as string);
-    // Ответил кандидат — прерванный вопрос уже не продолжится.
-    if (utterance.role !== 'interviewer') {
-      interrupted = null;
-      return;
-    }
-    const s = deps.settings();
-    if (s.mode !== 'interview' || !s.interview.autoAnswer || !deps.listening() || !deps.warningSeen()) return;
-    // Продолжение само законченный вопрос — отвечаем на него (несколько вопросов подряд — ответ на последний); иначе дописываем к прерванному.
-    const resumed = interrupted && !utterance.question ? interrupted : null;
-    interrupted = null;
-    const question = resumed ? `${resumed.question} ${utterance.text}` : utterance.text;
-    if (resumed && isIncompleteUtterance(question)) {
-      interrupted = { question, ids: [...resumed.ids, utterance.id] };
-      return;
-    }
-    if (!resumed && !utterance.question) return;
-    if (words(question) < MIN_QUESTION_WORDS) return;
-    // Возраст — от конца реплики: долгий вопрос HR не устаревает, пока он ещё звучит.
-    if (deps.now() - (utterance.endedAt ?? utterance.startedAt) > AUTO_ANSWER_MAX_AGE_MS) return;
-    const key = normalizeQuestion(question);
-    if (seenIds.has(utterance.id) || seenTexts.has(key) || autoFired >= AUTO_ANSWER_SESSION_LIMIT) return;
-    seenIds.add(utterance.id);
-    seenTexts.add(key);
-    const plan = planFor(question, utterance, s.interview.length, 'auto', resumed?.ids);
-    // Без ключа запрос сразу кончается ошибкой «нет ключа» в панели и в предел не идёт; сам он не повторяется.
-    if (deps.getApiKey()) autoFired++;
-    start(plan, false);
   };
 
-  const onChange = () => {
-    // Интервьюер продолжил говорить: автоответ на прежнюю реплику устарел. Ручной запрос остаётся — его просили.
-    // Отмена — только по распознанному тексту: шум и «угу» без финала менеджер выбросит, а ответ пропал бы.
-    const pending = dialogue.pending();
-    if (active?.origin === 'auto' && pending && pending.text.trim() !== '' && lastPlan) {
-      interrupted = { question: lastPlan.question, ids: lastPlan.parts };
-      abortActive();
-    }
-    emit();
-  };
-
-  /** Ручной ответ при пустом поле: новая реплика интервьюера (открытая с текстом или законченная после вопроса) важнее прошлого вопроса. */
-  const manualTarget = (): { utterance: InterviewUtterance; question: string; alsoIn: string[] } | null => {
+  /**
+   * Цель ответа при пустом поле (R04.1): последняя реплика собеседника. Новая — открытая с текстом или законченная
+   * после последнего вопроса — важнее прошлого вопроса; иначе последний вопрос; вопросов не было — его последняя реплика.
+   */
+  const manualTarget = (): InterviewUtterance | null => {
     const pending = dialogue.pending();
     const history = dialogue.history();
     let newest: InterviewUtterance | null = null;
-    for (let i = history.length - 1; i >= 0 && !newest; i--) if (history[i]!.role === 'interviewer') newest = history[i]!;
+    for (let i = history.length - 1; i >= 0 && !newest; i--) if (history[i]!.role === 'interviewer' && history[i]!.text.trim() !== '') newest = history[i]!;
     const asked = dialogue.lastQuestion();
-    const fresh = pending && pending.text.trim() !== '' ? pending : newest && newest.id !== asked?.id ? newest : null;
-    if (!fresh) return asked ? { utterance: asked, question: asked.text.trim(), alsoIn: [] } : null;
-    // Новая реплика продолжает прерванный автоответ — вопрос целиком, как сделал бы автоответ.
-    const resumed = interrupted && !fresh.question ? interrupted : null;
-    return { utterance: fresh, question: resumed ? `${resumed.question} ${fresh.text.trim()}` : fresh.text.trim(), alsoIn: resumed?.ids ?? [] };
+    if (pending && pending.text.trim() !== '') return pending;
+    return newest && newest.id !== asked?.id ? newest : asked;
   };
 
-  const offs = [dialogue.onComplete(onComplete), dialogue.onChange(onChange)];
+  const offs = [dialogue.onComplete(onComplete), dialogue.onChange(emit)];
 
   return {
     state,
     generate(req) {
       const s = deps.settings();
-      if (s.mode !== 'interview') return { refused: 'mode' };
       if (!deps.warningSeen()) return { refused: 'welcome' };
       let plan: Plan;
       if (req.variant) {
@@ -310,21 +286,18 @@ export function createInterviewService(deps: InterviewDeps): InterviewService {
       } else {
         const typed = req.question?.trim() ?? '';
         if (typed !== '') {
-          // «Ответить на эту» присылает текст реплики: по нему находятся её id и замеры.
-          plan = planFor(typed, dialogue.history().find((u) => u.text.trim() === typed) ?? null, s.interview.length, 'manual');
+          // «Ответить на это» присылает текст реплики: по нему находятся её id и замеры.
+          plan = planFor(typed, dialogue.history().find((u) => u.text.trim() === typed) ?? null, s.interview.length);
         } else {
           const target = manualTarget();
-          if (!target || target.question === '') return { refused: 'no-question' };
-          plan = planFor(target.question, target.utterance, s.interview.length, 'manual', target.alsoIn);
-          if (deps.getApiKey()) {
-            // Ответ на открытую реплику уже дан: когда она закончится, автоответ его не подменит.
-            if (!target.utterance.complete) seenIds.add(target.utterance.id);
-            if (target.alsoIn.length > 0) interrupted = null;
-          }
+          if (!target) return { refused: 'no-question' };
+          plan = planFor(target.text.trim(), target, s.interview.length);
         }
       }
-      if (!deps.getApiKey()) return { refused: 'no-key' };
-      return { answerId: start(plan, s.interview.withScreen) };
+      // Источник не подключён: запрос не уходит, окно ведёт в настройки (R02.1).
+      const view = deps.router.view();
+      if (!view.ready) return { refused: view.source === 'chatgpt' ? 'signed-out' : 'no-key' };
+      return { answerId: start(plan, s.withScreen) };
     },
     cancel() {
       if (!active) return;
@@ -332,21 +305,18 @@ export function createInterviewService(deps: InterviewDeps): InterviewService {
       emit();
     },
     copy() {
-      // Комментарий модели — не реплика: в буфер его не кладём.
-      if (!answer || answer.text.trim() === '' || answer.meta) return false;
-      deps.writeClipboard(answer.text);
+      // Комментарий модели — не фраза: в буфер его не кладём.
+      if (!answer || answer.meta) return false;
+      const { phrase } = parseAnswer(answer.text);
+      if (phrase === '') return false;
+      deps.writeClipboard(phrase);
       return true;
     },
-    setRole: (id, role) => dialogue.setRole(id, role),
     reset() {
       abortActive();
       answer = null;
       lastPlan = null;
       earlier = [];
-      seenIds = new Set();
-      seenTexts = new Set();
-      interrupted = null;
-      autoFired = 0;
       timings.clear();
       dialogue.reset();
       emit();

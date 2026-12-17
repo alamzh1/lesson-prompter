@@ -5,22 +5,27 @@ import { HOTKEY_IDS, hotkeyDuplicates, normalizeAccelerator, type HotkeyId, type
 import type { ExportService, LessonLog } from './export-service';
 import { runAudioTest } from './audio-test';
 import { setLanguage } from '../renderer/strings';
-import { IpcChannel, type ErrorReportResult, type ExportOutcome, type SessionStartResult, type StartupNotice, type HintRequest, type InterviewGenerateResult, type NotesOpenResult, type NotesPosition, type PermissionState, type PermissionsInfo, type PublicSettings, type SaveKeyResult, type SettingsPatch } from '../shared/ipc';
-import { ANSWER_FORMATS, ANSWER_LENGTHS, clampReplicaCount, DEFAULT_PROFILE_ID, DEFAULT_SYSTEM_PROMPT, isKnownModel, MAX_PROFILE_NAME_LENGTH, MAX_PROFILES, MAX_SYSTEM_PROMPT_LENGTH, type AnswerFormat, type AnswerLength, type SubjectProfile } from '../shared/llm';
+import { IpcChannel, type ErrorReportResult, type ExportOutcome, type SessionStartResult, type StartupNotice, type InterviewGenerateResult, type NotesOpenResult, type NotesPosition, type PermissionState, type PermissionsInfo, type PublicSettings, type SaveKeyResult, type SettingsPatch, type OpenAiModelsResult } from '../shared/ipc';
+import { isKnownModel, isOpenAiModelId } from '../shared/llm';
+import { isAnswerSource } from '../shared/answer-source';
+import type { AnswerRouter, PlanModels } from './answer-router';
+import type { ChatgptAuth } from './chatgpt/auth';
+import { CHATGPT_USAGE_URL } from '../shared/answer-source';
+import { LlmError } from './hints/llm-provider';
 import { isSttKeyProvider, isSttLanguage, isSttProvider, type SttKeyProvider } from '../shared/stt';
 import { parseVocabulary } from '../shared/vocabulary';
-import { APP_MODES, INTERVIEW_SYSTEM_PROMPT, MAX_CONTEXT_LENGTH, sanitizeInterviewSettings, type AppMode } from '../shared/interview';
+import { MAX_ANSWER_INSTRUCTIONS, MAX_CONTEXT_LENGTH, sanitizeInterviewSettings } from '../shared/interview';
 import { whisperModel as findWhisperModel } from '../shared/whisper';
 import type { GigaamInstaller } from './stt/gigaam-install';
 import type { WhisperInstaller } from './stt/whisper-install';
 import type { AudioService } from './audio/audio-service';
 import type { SttService } from './stt/stt-service';
 import type { TranscriptStore } from './stt/transcript-store';
-import type { HintService } from './hints/hint-service';
 import type { InterviewService } from './interview/interview-service';
 import { clampFontSize, clampTeleprompterSpeed } from '../shared/notes';
 import type { CheckService } from './invisibility/check-service';
 import type { NotesService } from './notes/notes-service';
+import { pastedNoteName } from './notes/profile-note';
 import type { SecretsService } from './secrets';
 import type { CostMeter } from './session/cost-meter';
 import type { SessionController } from './session/session-controller';
@@ -28,16 +33,17 @@ import type { Settings, SettingsService } from './settings';
 import { WELCOME_VERSION } from './window-geometry';
 import type { WindowManager } from './window-manager';
 
-export function activeProfile(s: Settings): SubjectProfile {
-  // sanitizeSettings гарантирует общий профиль и существующий activeProfileId.
-  return s.profiles.find((p) => p.id === s.activeProfileId) ?? (s.profiles[0] as SubjectProfile);
-}
-
 export type SttKeys = { for(provider: SttKeyProvider): SecretsService };
 
-export function publicSettings(settings: SettingsService, secrets: SecretsService, sttKeys: SttKeys, defaultExportDir: string): PublicSettings {
+export function publicSettings(settings: SettingsService, secrets: SecretsService, sttKeys: SttKeys, defaultExportDir: string, router: Pick<AnswerRouter, 'view' | 'chatgptView'>): PublicSettings {
   const s = settings.get();
   return {
+    answer: router.view(),
+    chatgpt: router.chatgptView(),
+    hasOpenAiKey: sttKeys.for('openai').hasApiKey(),
+    ...(s.openaiModel === undefined ? {} : { openaiModel: s.openaiModel }),
+    ...(s.chatgptModel === undefined ? {} : { chatgptModel: s.chatgptModel }),
+    chatgptNoticeShown: s.chatgptNoticeShown === true,
     hotkeys: activeHotkeys(s),
     hotkeyOverrides: s.hotkeys,
     arrowHotkeys: s.arrowHotkeys,
@@ -49,8 +55,7 @@ export function publicSettings(settings: SettingsService, secrets: SecretsServic
     ...(s.wizardStatus ? { wizardStatus: s.wizardStatus } : {}),
     damagedKeys: { anthropic: secrets.isDamaged(), deepgram: sttKeys.for('deepgram').isDamaged(), openai: sttKeys.for('openai').isDamaged() },
     model: s.model,
-    systemPrompt: activeProfile(s).prompt,
-    defaultSystemPrompt: DEFAULT_SYSTEM_PROMPT,
+    answerInstructions: s.answerInstructions,
     hasApiKey: secrets.hasApiKey(),
     encryptionAvailable: secrets.encryptionAvailable(),
     hintBarDismissed: s.hintBarDismissed,
@@ -63,14 +68,9 @@ export function publicSettings(settings: SettingsService, secrets: SecretsServic
     hasSttKeys: { deepgram: sttKeys.for('deepgram').hasApiKey(), openai: sttKeys.for('openai').hasApiKey() },
     sttProvider: s.sttProvider,
     whisperModel: s.whisperModel,
-    vocabulary: (activeProfile(s).vocabulary ?? []).join('\n'),
-    profiles: s.profiles,
-    activeProfileId: s.activeProfileId,
-    autoHint: s.autoHint,
-    replicaCount: s.replicaCount,
-    mode: s.mode,
+    vocabulary: s.vocabulary.join('\n'),
+    withScreen: s.withScreen,
     interview: s.interview,
-    defaultInterviewPrompt: INTERVIEW_SYSTEM_PROMPT,
     ...(s.micId === undefined ? {} : { micId: s.micId }),
     ...(s.systemDeviceId === undefined ? {} : { systemDeviceId: s.systemDeviceId }),
   };
@@ -82,41 +82,23 @@ function deviceIdPatch(value: unknown): string | undefined {
   return typeof value === 'string' && value !== '' && value.length <= MAX_DEVICE_ID_LENGTH ? value : undefined;
 }
 
-function applyProfilePatch(settings: SettingsService, patch: SettingsPatch): void {
-  const { profiles } = settings.get();
-  if (typeof patch.addProfile === 'string' && patch.addProfile.trim() !== '' && profiles.length < MAX_PROFILES) {
-    let n = profiles.length;
-    while (profiles.some((p) => p.id === `p${n}`)) n++;
-    const added: SubjectProfile = { id: `p${n}`, name: patch.addProfile.trim().slice(0, MAX_PROFILE_NAME_LENGTH), prompt: DEFAULT_SYSTEM_PROMPT, length: 'normal', format: 'auto' };
-    settings.update({ profiles: [...profiles, added], activeProfileId: added.id });
-  }
-  if (typeof patch.deleteProfile === 'string' && patch.deleteProfile !== DEFAULT_PROFILE_ID) {
-    const current = settings.get();
-    settings.update({ profiles: current.profiles.filter((p) => p.id !== patch.deleteProfile), ...(current.activeProfileId === patch.deleteProfile ? { activeProfileId: DEFAULT_PROFILE_ID } : {}) });
-  }
-  if (typeof patch.activeProfileId === 'string' && settings.get().profiles.some((p) => p.id === patch.activeProfileId)) settings.update({ activeProfileId: patch.activeProfileId });
-  const edit = patch.profile;
-  if (edit && typeof edit === 'object' && typeof edit.id === 'string') {
-    const name = typeof edit.name === 'string' && edit.name.trim() !== '' ? edit.name.slice(0, MAX_PROFILE_NAME_LENGTH) : undefined;
-    const length = ANSWER_LENGTHS.includes(edit.length as AnswerLength) ? edit.length : undefined;
-    const format = ANSWER_FORMATS.includes(edit.format as AnswerFormat) ? edit.format : undefined;
-    settings.update({ profiles: settings.get().profiles.map((p) => (p.id === edit.id ? { ...p, ...(name ? { name } : {}), ...(length ? { length } : {}), ...(format ? { format } : {}) } : p)) });
-  }
-}
-
 /** Данные из renderer не считаем верными: в настройки попадает только то, что прошло проверку. */
 export function applyPatch(settings: SettingsService, patch: SettingsPatch): void {
   if (isKnownModel(patch.model)) settings.update({ model: patch.model });
-  if (APP_MODES.includes(patch.mode as AppMode)) settings.update({ mode: patch.mode });
+  if (isAnswerSource(patch.answerSource)) settings.update({ answerSource: patch.answerSource });
+  if (patch.openaiModel === null) settings.update({ openaiModel: undefined });
+  else if (isOpenAiModelId(patch.openaiModel)) settings.update({ openaiModel: patch.openaiModel });
+  if (patch.chatgptModel === null) settings.update({ chatgptModel: undefined });
+  else if (isOpenAiModelId(patch.chatgptModel)) settings.update({ chatgptModel: patch.chatgptModel });
+  if (patch.chatgptNoticeShown === true) settings.update({ chatgptNoticeShown: true });
   applyInterviewPatch(settings, patch.interview);
-  if (typeof patch.systemPrompt === 'string') {
-    const prompt = patch.systemPrompt.slice(0, MAX_SYSTEM_PROMPT_LENGTH);
-    const current = settings.get();
-    if (current.activeProfileId === DEFAULT_PROFILE_ID) settings.update({ systemPrompt: prompt.trim() === '' || prompt === DEFAULT_SYSTEM_PROMPT ? undefined : prompt });
-    else settings.update({ profiles: current.profiles.map((p) => (p.id === current.activeProfileId ? { ...p, prompt: prompt.trim() === '' ? DEFAULT_SYSTEM_PROMPT : prompt } : p)) });
+  if (typeof patch.answerInstructions === 'string') {
+    // Перенесённое из предметов длиннее предела не обрезается: такой текст можно только сократить.
+    const limit = Math.max(MAX_ANSWER_INSTRUCTIONS, settings.get().answerInstructions.length);
+    const text = patch.answerInstructions.slice(0, limit);
+    settings.update({ answerInstructions: text.trim() === '' ? undefined : text });
   }
-  applyProfilePatch(settings, patch);
-  if (typeof patch.autoHint === 'boolean') settings.update({ autoHint: patch.autoHint });
+  if (typeof patch.withScreen === 'boolean') settings.update({ withScreen: patch.withScreen });
   if (THEMES.includes(patch.theme as never)) settings.update({ theme: patch.theme });
   if (UI_LANGUAGES.includes(patch.language as never)) settings.update({ language: patch.language });
   if (patch.exportDir === null) settings.update({ exportDir: undefined });
@@ -124,7 +106,6 @@ export function applyPatch(settings: SettingsService, patch: SettingsPatch): voi
   if (patch.wizardStatus === null) settings.update({ wizardStatus: undefined, wizardStep: 0 });
   else if (patch.wizardStatus === 'skipped' || patch.wizardStatus === 'done') settings.update({ wizardStatus: patch.wizardStatus });
   if (typeof patch.wizardStep === 'number' && Number.isInteger(patch.wizardStep)) settings.update({ wizardStep: Math.min(WIZARD_STEPS - 1, Math.max(0, patch.wizardStep)) });
-  if (typeof patch.replicaCount === 'number') settings.update({ replicaCount: clampReplicaCount(patch.replicaCount) });
   if (typeof patch.hintBarDismissed === 'boolean') settings.update({ hintBarDismissed: patch.hintBarDismissed });
   if (patch.welcomeShown === true) settings.update({ welcomeVersion: WELCOME_VERSION });
   if (patch.welcomeShown === false) settings.update({ welcomeVersion: undefined });
@@ -139,32 +120,21 @@ export function applyPatch(settings: SettingsService, patch: SettingsPatch): voi
   if (typeof patch.whisperModel === 'string') settings.update({ whisperModel: findWhisperModel(patch.whisperModel).id });
   if (typeof patch.vocabulary === 'string') {
     const terms = parseVocabulary(patch.vocabulary);
-    const current = settings.get();
-    settings.update({ profiles: current.profiles.map((p) => (p.id === current.activeProfileId ? withVocabulary(p, terms) : p)) });
+    settings.update({ vocabulary: terms.length > 0 ? terms : undefined });
   }
 }
 
-/**
- * Слияние с текущими, затем та же очистка, что у файла: обрезка, зажим паузы, сброс промпта.
- * candidate заменяется целиком; undefined в патче поле не стирает. Профили предмета не трогаются.
- */
+/** Слияние с текущими, затем та же очистка, что у файла: зажим паузы, лишние поля уходят. undefined в патче поле не стирает. */
 function applyInterviewPatch(settings: SettingsService, patch: unknown): void {
   if (typeof patch !== 'object' || patch === null || Array.isArray(patch)) return;
   const defined = Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== undefined));
   settings.update({ interview: sanitizeInterviewSettings({ ...settings.get().interview, ...defined }) });
 }
 
-function withVocabulary(profile: SubjectProfile, terms: string[]): SubjectProfile {
-  const next: SubjectProfile = { ...profile };
-  if (terms.length > 0) next.vocabulary = terms;
-  else delete next.vocabulary;
-  return next;
-}
-
 /** Что из настроек меняет соединение с провайдером: тогда источники переоткрываются. */
 function speechFingerprint(s: Settings): string {
   // Язык важен только GigaAM: смена на русский снимает ошибку сразу. У остальных он действует со следующего «Слушать».
-  return JSON.stringify([s.sttProvider, s.whisperModel, s.activeProfileId, activeProfile(s).vocabulary ?? [], s.sttProvider === 'gigaam' ? s.sttLanguage : '']);
+  return JSON.stringify([s.sttProvider, s.whisperModel, s.vocabulary, s.sttProvider === 'gigaam' ? s.sttLanguage : '']);
 }
 
 /** «Слушать»: кнопка и хоткей идут сюда же. Источники берутся из настроек. */
@@ -204,13 +174,19 @@ export function planHotkeys(change: unknown): { ok: true; overrides: Record<stri
 export function registerIpcHandlers(deps: {
   windows: WindowManager;
   check: CheckService;
-  hints: HintService;
   interview: InterviewService;
+  answerRouter: AnswerRouter & PlanModels;
+  /** Вход через подписку ChatGPT: токены не покидают его, окну — только состояние. */
+  chatgpt: ChatgptAuth;
+  /** Системный браузер через проверку адреса (chatgpt/external.ts). */
+  openExternal(url: string): Promise<void>;
   settings: SettingsService;
   secrets: SecretsService;
   notes: NotesService;
   /** Выбор файла: системный диалог, в тестах подменяется. null — отказ. */
   notesPicker: { pick(): Promise<string | null> };
+  /** Папка конспектов, которые создаёт программа («Вставить текст»). */
+  notesDir: string;
   audio: AudioService;
   stt: SttService;
   sttKeys: SttKeys;
@@ -238,9 +214,9 @@ export function registerIpcHandlers(deps: {
   /** Ответ окну «есть ли несохранённый урок». Отдельным объектом: тест подменяет его, чтобы воспроизвести гонку. */
   lessonCheck: { unsaved(): boolean };
 }): void {
-  const { windows, check, hints, interview, settings, secrets, notes, notesPicker, audio, stt, sttKeys, whisper, gigaam, transcript, session, meter, defaultExportDir, applyHotkeys, exporter, lessonLog, exportPicker, clearLesson, onViewChanged } = deps;
+  const { windows, check, interview, answerRouter, chatgpt, settings, secrets, notes, notesPicker, audio, stt, sttKeys, whisper, gigaam, transcript, session, meter, defaultExportDir, applyHotkeys, exporter, lessonLog, exportPicker, clearLesson, onViewChanged } = deps;
   const publish = (): PublicSettings => {
-    const next = publicSettings(settings, secrets, sttKeys, defaultExportDir);
+    const next = publicSettings(settings, secrets, sttKeys, defaultExportDir, answerRouter);
     windows.send(IpcChannel.settingsChanged, next);
     return next;
   };
@@ -250,26 +226,15 @@ export function registerIpcHandlers(deps: {
   ipcMain.handle(IpcChannel.runCheck, () => check.run());
   ipcMain.handle(IpcChannel.getLastCheck, () => check.last());
 
-  ipcMain.handle(IpcChannel.hintRequest, (_event, request: HintRequest) => {
-    const hintId = hints.request(typeof request?.question === 'string' ? { question: request.question } : {});
-    if (hintId === null) windows.ensureVisible();
-    return hintId;
-  });
-  ipcMain.handle(IpcChannel.hintCancel, (_event, hintId: unknown) => {
-    if (typeof hintId === 'string') hints.cancel(hintId);
-  });
-  ipcMain.handle(IpcChannel.hintEndSession, () => hints.endSession());
-  ipcMain.handle(IpcChannel.hintHistory, () => hints.history());
-
   ipcMain.handle(IpcChannel.interviewGetState, () => interview.state());
   ipcMain.handle(IpcChannel.interviewGenerate, (_event, request: unknown): InterviewGenerateResult => {
     const body = typeof request === 'object' && request !== null ? (request as Record<string, unknown>) : {};
     const variant = body.variant === 'retry' || body.variant === 'shorter' || body.variant === 'longer' ? body.variant : undefined;
-    // Вопрос из поля длиннее контекста собеседования — не вопрос, а вставленный текст: обрезаем, как любое поле.
+    // Вопрос из поля длиннее 4000 знаков — не вопрос, а вставленный текст: обрезаем, как любое поле.
     const question = typeof body.question === 'string' ? body.question.slice(0, MAX_CONTEXT_LENGTH) : undefined;
     const result = interview.generate(variant ? { variant } : question !== undefined ? { question } : {});
     if ('answerId' in result) {
-      // Как у ручного ответа урока: окно видно, полоска раскрывает ответ, фокус остаётся у созвона.
+      // Окно видно, полоска раскрывает ответ, фокус остаётся у созвона.
       windows.ensureVisible();
       session.answerStarted();
       if (windows.isCompact()) windows.releaseFocusIfHeld();
@@ -278,23 +243,20 @@ export function registerIpcHandlers(deps: {
   });
   ipcMain.handle(IpcChannel.interviewCancel, () => interview.cancel());
   ipcMain.handle(IpcChannel.interviewCopy, () => interview.copy());
-  ipcMain.handle(IpcChannel.interviewSetRole, (_event, id: unknown, role: unknown) =>
-    typeof id === 'string' && (role === 'interviewer' || role === 'candidate') ? interview.setRole(id, role) : false,
-  );
 
   ipcMain.handle(IpcChannel.focusInput, () => windows.focusInput());
   ipcMain.handle(IpcChannel.releaseFocus, () => windows.releaseFocus());
   ipcMain.handle(IpcChannel.openSettings, () => windows.openSettings());
   ipcMain.handle(IpcChannel.closeSettings, () => windows.closeSettings());
 
-  ipcMain.handle(IpcChannel.getSettings, () => publicSettings(settings, secrets, sttKeys, defaultExportDir));
+  ipcMain.handle(IpcChannel.getSettings, () => publicSettings(settings, secrets, sttKeys, defaultExportDir, answerRouter));
   ipcMain.handle(IpcChannel.setSettings, (_event, patch: SettingsPatch) => {
     const before = speechFingerprint(settings.get());
     const viewBefore = settings.get().language;
-    const modeBefore = settings.get().mode;
+    const sourceBefore = settings.get().answerSource;
     if (patch && typeof patch === 'object') applyPatch(settings, patch);
-    // Ответ собеседования, начатый в другом режиме, не должен доехать в чужую панель.
-    if (settings.get().mode !== modeBefore) interview.cancel();
+    // Источник сменили во время ответа: идущий ответ отменяется, следующий пойдёт через новый (R11.1).
+    if (settings.get().answerSource !== sourceBefore) interview.cancel();
     // Провайдер, модель или словарь поменялись: следующее соединение уже с ними, перезапуск не нужен.
     if (speechFingerprint(settings.get()) !== before) stt.keysChanged();
     if (settings.get().language !== viewBefore) {
@@ -312,6 +274,54 @@ export function registerIpcHandlers(deps: {
   ipcMain.handle(IpcChannel.deleteApiKey, () => {
     secrets.deleteApiKey();
     publish();
+  });
+  // Ключ OpenAI для ответов — тот же файл, что для распознавания: распознавание тоже узнаёт о новом ключе.
+  ipcMain.handle(IpcChannel.saveOpenAiKey, (_event, key: unknown): SaveKeyResult => {
+    if (typeof key !== 'string') return { ok: false, error: 'invalid-key' };
+    const error = sttKeys.for('openai').setApiKey(key);
+    if (error) return { ok: false, error };
+    stt.keysChanged();
+    publish();
+    return { ok: true };
+  });
+  ipcMain.handle(IpcChannel.deleteOpenAiKey, () => {
+    sttKeys.for('openai').deleteApiKey();
+    stt.keysChanged();
+    publish();
+  });
+  // Состояние входа меняется и без окна (обновление токена истекло): оба окна узнают сразу.
+  chatgpt.onChange((view) => {
+    // Выход или другой аккаунт: модель прежнего у нового может не быть — снова «по умолчанию» из его списка.
+    if (answerRouter.syncChatgptAccount()) settings.update({ chatgptModel: undefined });
+    windows.send(IpcChannel.chatgptAuth, view);
+    windows.sendToSettings(IpcChannel.chatgptAuth, view);
+    publish();
+  });
+  ipcMain.handle(IpcChannel.chatgptSignIn, () => chatgpt.signIn());
+  ipcMain.handle(IpcChannel.chatgptCancelSignIn, () => chatgpt.cancelSignIn());
+  ipcMain.handle(IpcChannel.chatgptSignOut, async () => {
+    // Ответ по подписке без входа не доживёт: отменяем сразу, как при смене источника.
+    if (settings.get().answerSource === 'chatgpt') interview.cancel();
+    await chatgpt.signOut();
+  });
+  ipcMain.handle(IpcChannel.chatgptModels, async (): Promise<OpenAiModelsResult> => {
+    try {
+      const { models, defaultModel } = await answerRouter.chatgptModels(new AbortController().signal);
+      publish();
+      return { ok: true, models, defaultModel };
+    } catch (error) {
+      return { ok: false, error: error instanceof LlmError ? error.code : 'network' };
+    }
+  });
+  // Адрес зашит здесь: из окна в браузер уходит только эта страница.
+  ipcMain.handle(IpcChannel.chatgptOpenUsage, () => deps.openExternal(CHATGPT_USAGE_URL).catch(() => undefined));
+  ipcMain.handle(IpcChannel.openaiModels, async (): Promise<OpenAiModelsResult> => {
+    try {
+      const { models, defaultModel } = await answerRouter.openaiModels(new AbortController().signal);
+      return { ok: true, models, defaultModel };
+    } catch (error) {
+      return { ok: false, error: error instanceof LlmError ? error.code : 'network' };
+    }
   });
 
   ipcMain.handle(IpcChannel.saveHotkeys, (_event, change: unknown): HotkeysResult => {
@@ -373,6 +383,7 @@ export function registerIpcHandlers(deps: {
     return path === null ? { ok: false, error: 'cancelled' } : notes.open(path);
   });
   ipcMain.handle(IpcChannel.notesOpenRecent, (_event, path: unknown): NotesOpenResult => (typeof path === 'string' ? notes.openRecent(path) : { ok: false, error: 'missing' }));
+  ipcMain.handle(IpcChannel.notesNewText, (): NotesOpenResult => notes.create(deps.notesDir, pastedNoteName(new Date())));
   ipcMain.handle(IpcChannel.notesRecent, () => notes.recent());
   ipcMain.handle(IpcChannel.notesEdit, (_event, text: unknown) => {
     if (typeof text === 'string') notes.edit(text);

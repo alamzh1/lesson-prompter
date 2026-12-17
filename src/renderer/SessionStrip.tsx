@@ -1,35 +1,14 @@
 import { useEffect, useMemo, type ReactNode } from 'react';
 import { RecordIndicator } from './AudioControl';
+import { answerSourceLabel } from '../shared/answer-source';
 import { stripPreview, refusedText } from './interview-view';
 import { useAppStore } from './store';
-import type { HintRecord } from '../shared/ipc';
-import { audioErrorText, hintErrorText, hotkeyLabel, screenSkippedText, sttErrorText, sttNoKeyText, strings } from './strings';
-
-/** Что на самом деле ушло в запрос. Без этой строки ответ без контекста выглядел бы ответом по уроку. */
-export function ContextLine({ hint }: { hint: HintRecord }) {
-  const context = hint.context;
-  if (!context) return null;
-  const lesson = context.notesChars > 0 || context.replicas > 0 || hint.withScreen;
-  // Пока идёт снимок, неизвестно, войдёт ли он: «только по вопросу» здесь было бы неправдой.
-  if (!lesson && hint.status === 'pending' && hint.origin !== 'auto' && !hint.screenSkipped) return null;
-  const parts = [
-    ...(hint.withScreen ? [strings.chat.contextScreen] : []),
-    ...(context.notesChars > 0 ? [strings.chat.contextNotes] : []),
-    ...(context.replicas > 0 ? [strings.chat.contextReplicas(context.replicas)] : []),
-    ...(context.earlierAnswers > 0 ? [strings.chat.contextEarlier(context.earlierAnswers)] : []),
-  ];
-  return (
-    <p className={`answer-context${lesson ? '' : ' answer-context-none'}`} data-testid="answer-context" data-context={lesson ? 'lesson' : 'none'}>
-      {lesson ? strings.chat.contextUsed(parts) : strings.chat.contextNone}
-    </p>
-  );
-}
+import { audioErrorText, hotkeyLabel, sttErrorText, sttNoKeyText, strings } from './strings';
 
 function useNotices(isMac: boolean): string[] {
   const audio = useAppStore((s) => s.audio);
   const stt = useAppStore((s) => s.stt);
   const failures = useAppStore((s) => s.windowState.hotkeyFailures);
-  const limit = useAppStore((s) => s.session.autoHintLimitReached);
   const language = useAppStore((s) => s.settings?.language);
   return useMemo(() => {
     const list: string[] = [];
@@ -41,46 +20,40 @@ function useNotices(isMac: boolean): string[] {
     }
     if (stt && !stt.hasKey) list.push(sttNoKeyText(stt.provider));
     for (const hotkey of failures) list.push(strings.hotkeyBusy(hotkeyLabel(hotkey, isMac)));
-    if (limit) list.push(strings.chat.autoHintLimit);
     return list;
-  }, [audio, stt, failures, limit, isMac, language]);
+  }, [audio, stt, failures, isMac, language]);
 }
 
 /** Полоска сеанса. Всплывающих подсказок нет: в окне высотой в строку им негде появиться. */
 export function SessionStrip({ composer, isMac }: { composer: ReactNode; isMac: boolean }) {
   const session = useAppStore((s) => s.session);
-  const hints = useAppStore((s) => s.hints);
-  const interviewMode = useAppStore((s) => s.settings?.mode === 'interview');
   const interview = useAppStore((s) => s.interview);
   const refused = useAppStore((s) => s.interviewRefused);
-  const autoHint = useAppStore((s) => (interviewMode ? s.settings?.interview.autoAnswer === true : s.settings?.autoHint === true));
-  const newest = hints.at(-1) ?? null;
+  const answerSource = useAppStore((s) => s.settings?.answer);
   const baseNotices = useNotices(isMac);
-  const notices = interviewMode && refused ? [...baseNotices, refusedText(refused)] : baseNotices;
-  const generating = interviewMode ? interview?.phase === 'generating' : newest?.status === 'pending' || newest?.status === 'streaming';
-  const showPreview = (interviewMode || newest !== null) && !session.answerOpen;
+  const notices = refused ? [...baseNotices, refusedText(refused)] : baseNotices;
+  const generating = interview?.phase === 'generating';
+  // Превью — когда есть что показать: ответ или речь собеседника. Иначе полоска в одну строку.
+  const hasPreview = interview !== null && (interview.answer !== null || (interview.pending?.text ?? '') !== '');
+  const showPreview = hasPreview && !session.answerOpen;
   const hasBelow = showPreview || notices.length > 0;
 
   useEffect(() => {
     void window.api.sessionSetPreview(hasBelow);
   }, [hasBelow]);
 
-  const previewText = () => {
-    if (interviewMode) return stripPreview(interview);
-    if (!newest) return '';
-    if (newest.status === 'error' && newest.error) return hintErrorText(newest.error);
-    if (newest.text) return newest.text;
-    return newest.status === 'pending' ? strings.chat.thinking : strings.chat.cancelled;
-  };
-
   return (
     <>
       <header className="session-strip" data-testid="session-strip">
         <RecordIndicator />
-        {autoHint && <span className="session-auto" data-testid="session-auto">{strings.chat.autoHintOn}</span>}
+        {answerSource && (
+          <span className={`answer-source muted${answerSource.ready ? '' : ' answer-source-off'}`} data-testid="session-source" data-ready={answerSource.ready}>
+            {answerSourceLabel(answerSource)}
+          </span>
+        )}
         {composer}
-        {generating && (interviewMode || newest) && (
-          <button className="button-action button-stop" data-testid="session-stop" onClick={() => void (interviewMode ? window.api.interviewCancel() : window.api.hintCancel(newest?.hintId ?? ''))}>
+        {generating && (
+          <button className="button-action button-stop" data-testid="session-stop" onClick={() => void window.api.interviewCancel()}>
             {strings.buttons.stop}
           </button>
         )}
@@ -95,14 +68,8 @@ export function SessionStrip({ composer, isMac }: { composer: ReactNode; isMac: 
         <div className="session-below">
           {showPreview && (
             <button className="session-preview" data-testid="session-preview" aria-label={strings.chat.expandAnswer} onClick={() => void window.api.sessionSetAnswerOpen(true)}>
-              {!interviewMode && newest?.context?.notesChars === 0 && newest.context.replicas === 0 && !newest.withScreen && <ContextLine hint={newest} />}
-              {!interviewMode && newest?.screenSkipped && (
-                <span className="session-preview-mark" data-testid="session-preview-no-screen">
-                  {screenSkippedText(newest.screenSkipped, isMac)}
-                </span>
-              )}
               <span className="session-preview-text" data-testid="session-preview-text">
-                {previewText()}
+                {stripPreview(interview)}
               </span>
             </button>
           )}

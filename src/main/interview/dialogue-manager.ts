@@ -13,7 +13,10 @@ export interface SpeakerResolver {
   role(event: SttEvent): InterviewRole;
 }
 
-/** Голоса внутри одного источника не разделяются: интервьюер — весь источник из настройки. */
+/** Собеседник — всегда звук созвона (системный звук), «Я» — микрофон (ADR 0004, 0011). */
+export const INTERVIEWER_SOURCE: AudioSource = 'student';
+
+/** Голоса внутри одного источника не разделяются: собеседник — весь источник. */
 export function sourceSpeakerResolver(interviewerSource: () => AudioSource): SpeakerResolver {
   return { role: (event) => (event.speaker === interviewerSource() ? 'interviewer' : 'candidate') };
 }

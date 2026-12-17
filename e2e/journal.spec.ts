@@ -46,18 +46,18 @@ test('сбои провайдера в журнале: код и статус е
   anthropic.queue({ status: 500, body: `{"error":"${QUESTION}"}` }, { status: 401, echoHeaders: true });
   await id('question').fill(`${QUESTION} 1`);
   await id('ask').click();
-  await expect.poll(() => seam(app, (s) => s.hintHistory().at(-1)?.status)).toBe('error');
+  await expect.poll(() => seam(app, (s) => s.interviewState().answer?.status)).toBe('error');
   await id('question').fill(`${QUESTION} 2`);
   await id('ask').click();
   await expect.poll(() => anthropic.requests.length).toBe(2);
-  await expect.poll(() => seam(app, (s) => s.hintHistory().map((h) => h.status).join())).toMatch(/^(error,)*error$/);
+  await expect.poll(() => seam(app, (s) => s.interviewState().answer?.status)).toBe('error');
   await seam(app, (s) => s.crashRenderer());
 
   await expect.poll(journalText).toMatch(/\twindow\trender-process-gone\t/);
   const text = await journalText();
   expect(text).toMatch(/\twarn\tanthropic\thttp-401\t/);
   expect(text).toMatch(/\twarn\tanthropic\thttp-500\t/);
-  expect(text).toMatch(/\twarn\thints\tbad-key\t/);
+  expect(text).toMatch(/\twarn\tinterview\tbad-key\t/);
   expect(text).toMatch(/^\d{4}-\d\d-\d\dT[\d:.]+Z\t(info|warn|error)\t/m);
   for (const secret of [ANTHROPIC_KEY, 'E2EJOURNALSECRET', DEEPGRAM_KEY, QUESTION, 'x-api-key', `${homedir()}/`]) {
     expect(text.includes(secret), secret).toBe(false);
@@ -74,7 +74,7 @@ test('отчёт об ошибке: сначала видно, что войдё
   anthropic.queue({ status: 401 });
   await id('question').fill(QUESTION);
   await id('ask').click();
-  await expect.poll(() => seam(app, (s) => s.hintHistory().at(-1)?.status)).toBe('error');
+  await expect.poll(() => seam(app, (s) => s.interviewState().answer?.status)).toBe('error');
 
   const [settings] = await Promise.all([app.waitForEvent('window'), id('open-settings').click()]);
   await id('settings', settings).waitFor();

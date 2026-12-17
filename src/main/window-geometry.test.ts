@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { DEFAULT_MODEL, DEFAULT_SYSTEM_PROMPT } from '../shared/llm';
-import { defaultInterviewSettings, INTERVIEW_SYSTEM_PROMPT } from '../shared/interview';
+import { DEFAULT_MODEL } from '../shared/llm';
+import { defaultInterviewSettings } from '../shared/interview';
 import {
   clampOpacity,
   COMPACT_SIZE,
@@ -129,16 +129,15 @@ describe('sanitizeSettings', () => {
       sttLanguage: 'ru',
       sttProvider: 'gigaam',
       whisperModel: 'base',
-      profiles: [{ id: 'default', name: 'Общий', prompt: DEFAULT_SYSTEM_PROMPT, length: 'normal', format: 'auto' }],
-      activeProfileId: 'default',
-      autoHint: false,
-      replicaCount: 8,
+      answerSource: 'chatgpt',
+      answerInstructions: '',
+      vocabulary: [],
+      withScreen: false,
       hotkeys: {},
       arrowHotkeys: true,
       theme: 'dark',
       language: 'ru',
       wizardStep: 0,
-      mode: 'lesson',
       interview: defaultInterviewSettings(),
     });
   });
@@ -159,10 +158,10 @@ describe('sanitizeSettings', () => {
     expect(sanitizeSettings({ sttProvider: 'evil', whisperModel: '../../x' })).toMatchObject({ sttProvider: 'gigaam', whisperModel: 'base' });
   });
 
-  it('словарь профиля: чистится, без повторов; пустой не хранится', () => {
-    const settings = sanitizeSettings({ profiles: [{ id: 'default', vocabulary: [' дробь ', 'Дробь', 5, ''] }, { id: 'p1', name: 'Физика', vocabulary: [] }] });
-    expect(settings.profiles[0]!.vocabulary).toEqual(['дробь']);
-    expect(settings.profiles[1]).not.toHaveProperty('vocabulary');
+  it('словарь: один на всё, чистится, без повторов', () => {
+    expect(sanitizeSettings({ vocabulary: [' дробь ', 'Дробь', 5, ''] }).vocabulary).toEqual(['дробь']);
+    expect(sanitizeSettings({ vocabulary: 'дробь' }).vocabulary).toEqual([]);
+    expect(sanitizeSettings({}).vocabulary).toEqual([]);
   });
 
   it('язык расшифровки: только известные значения, иначе русский', () => {
@@ -178,6 +177,8 @@ describe('sanitizeSettings', () => {
     expect(sanitizeSettings({ welcomeVersion: WELCOME_VERSION }).welcomeShown).toBe(true);
     expect(sanitizeSettings({ welcomeVersion: 'много' }).welcomeShown).toBe(false);
     expect(sanitizeSettings({ welcomeVersion: 2 }).welcomeShown, 'видевший старое напоминание увидит новое: снимок при каждом ответе').toBe(false);
+    expect(sanitizeSettings({ welcomeVersion: 3 }).welcomeShown, 'версия 5: куда уходят данные по источнику ответов — показать всем снова').toBe(false);
+    expect(WELCOME_VERSION).toBe(5);
   });
 
   it('настройки звука: системный звук выключается только явно, мусорный id не проходит', () => {
@@ -205,11 +206,9 @@ describe('sanitizeSettings', () => {
     });
   });
 
-  it('неизвестная модель и пустой промпт заменяются значениями по умолчанию', () => {
+  it('неизвестная модель заменяется значением по умолчанию', () => {
     expect(sanitizeSettings({ model: 'claude-старая' }).model).toBe(DEFAULT_MODEL);
     expect(sanitizeSettings({ model: 'claude-opus-5-5' }).model).toBe('claude-opus-5-5');
-    expect(sanitizeSettings({ systemPrompt: '   ' }).systemPrompt).toBeUndefined();
-    expect(sanitizeSettings({ systemPrompt: 'свой' }).systemPrompt).toBe('свой');
   });
 });
 
@@ -320,33 +319,24 @@ describe('полоска сеанса', () => {
   });
 });
 
-describe('профили и настройки ответа', () => {
-  it('по умолчанию один общий профиль, автоподсказка выключена, 8 реплик', () => {
-    const s = sanitizeSettings({});
-    expect(s.autoHint).toBe(false);
-    expect(s.replicaCount).toBe(8);
-    expect(s.profiles.map((p) => p.id)).toEqual(['default']);
-    expect(s.activeProfileId).toBe('default');
+describe('настройки версии 4', () => {
+  it('по умолчанию: источник — подписка ChatGPT, «Как отвечать» пусто, снимок выключен; предметов, реплик и автоподсказки нет', () => {
+    const s = sanitizeSettings({ profiles: [{ id: 'x' }], activeProfileId: 'x', replicaCount: 9, autoHint: true, systemPrompt: 'Свой' });
+    expect(s).toMatchObject({ answerSource: 'chatgpt', answerInstructions: '', withScreen: false });
+    for (const gone of ['profiles', 'activeProfileId', 'replicaCount', 'autoHint', 'systemPrompt', 'profileNoteText', 'profileNoteOpen']) expect(s, gone).not.toHaveProperty(gone);
   });
 
-  it('правленый системный промпт становится промптом общего профиля', () => {
-    expect(sanitizeSettings({ systemPrompt: 'Свой' }).profiles[0]?.prompt).toBe('Свой');
+  it('источник ответов — только известные значения', () => {
+    expect(sanitizeSettings({ answerSource: 'anthropic' }).answerSource).toBe('anthropic');
+    expect(sanitizeSettings({ answerSource: 'openai' }).answerSource).toBe('openai');
+    expect(sanitizeSettings({ answerSource: 'claude-pro' }).answerSource).toBe('chatgpt');
   });
 
-  it('мусор в файле: профили чистятся, чужой активный — общий, число реплик в диапазоне', () => {
-    const s = sanitizeSettings({ profiles: [{ id: 'x', name: 'Х', prompt: 'п', length: 'nope', format: 1 }, 'мусор', { name: 'без id' }], activeProfileId: 'нет', replicaCount: 999, autoHint: 'да' });
-    expect(s.profiles.map((p) => p.id)).toEqual(['default', 'x']);
-    expect(s.profiles[1]).toMatchObject({ length: 'normal', format: 'auto' });
-    expect(s.activeProfileId).toBe('default');
-    expect(s.replicaCount).toBe(50);
-    expect(s.autoHint).toBe(false);
-    expect(sanitizeSettings({ replicaCount: -1 }).replicaCount).toBe(0);
-  });
-
-  it('длина и формат общего профиля сохраняются', () => {
-    const s = sanitizeSettings({ profiles: [{ id: 'default', name: 'x', prompt: 'игнор', length: 'long', format: 'steps' }] });
-    expect(s.profiles[0]).toMatchObject({ length: 'long', format: 'steps' });
-    expect(s.profiles[0]?.prompt).not.toBe('игнор');
+  it('«Как отвечать» и текст переноса профиля хранятся как есть; снимок — только true', () => {
+    const s = sanitizeSettings({ answerInstructions: 'Коротко', withScreen: 'да', profileNoteText: '# Обо мне\n', profileNoteOpen: true });
+    expect(s).toMatchObject({ answerInstructions: 'Коротко', withScreen: false, profileNoteText: '# Обо мне\n', profileNoteOpen: true });
+    expect(sanitizeSettings({ answerInstructions: 5, profileNoteText: '  ' })).toMatchObject({ answerInstructions: '' });
+    expect(sanitizeSettings({ profileNoteText: '  ' })).not.toHaveProperty('profileNoteText');
   });
 
   it('сохранённое переназначение убранного действия askScreen не ломает чтение, остальные целы', () => {
@@ -357,26 +347,28 @@ describe('профили и настройки ответа', () => {
   });
 });
 
-describe('режим и настройки собеседования', () => {
-  it('старый config.json без них: урок, авто и снимок выключены, пауза 900, интервьюер — системный звук', () => {
-    const s = sanitizeSettings({ systemPrompt: 'Свой', autoHint: true });
-    expect(s.mode).toBe('lesson');
+describe('настройки ответа сеанса', () => {
+  it('старый config.json: пауза 900, длина обычная; лишние поля прежнего собеседования отбрасываются', () => {
+    const s = sanitizeSettings({ autoHint: true, mode: 'interview', interview: { systemPrompt: 'Суфлёр', autoAnswer: true, withScreen: true, candidate: { name: 'Иван' } } });
+    expect(s).not.toHaveProperty('mode');
     expect(s.interview).toEqual(defaultInterviewSettings());
-    expect(s.interview).toMatchObject({ autoAnswer: false, withScreen: false, endPauseMs: 900, interviewerSource: 'student', useNotes: true, length: 'normal' });
+    expect(s.interview).toEqual({ endPauseMs: 900, length: 'normal' });
   });
 
-  it('режим — только из списка', () => {
-    expect(sanitizeSettings({ mode: 'interview' }).mode).toBe('interview');
-    expect(sanitizeSettings({ mode: 'exam' }).mode).toBe('lesson');
-    expect(sanitizeSettings({ mode: 1 }).mode).toBe('lesson');
+  it('пауза зажимается в 500–3000', () => {
+    expect(sanitizeSettings({ interview: { endPauseMs: 10 } }).interview.endPauseMs).toBe(500);
   });
+});
 
-  it('собеседование хранится отдельно и не задевает профили урока', () => {
-    const s = sanitizeSettings({ systemPrompt: 'Урок', interview: { systemPrompt: 'Суфлёр', autoAnswer: true, endPauseMs: 10, candidate: { name: 'Иван' } } });
-    expect(s.systemPrompt).toBe('Урок');
-    expect(s.profiles[0]?.prompt).toBe('Урок');
-    expect(s.interview).toMatchObject({ systemPrompt: 'Суфлёр', autoAnswer: true, endPauseMs: 500 });
-    expect(s.interview.candidate.name).toBe('Иван');
-    expect(sanitizeSettings({ interview: { systemPrompt: INTERVIEW_SYSTEM_PROMPT } }).interview.systemPrompt).toBeUndefined();
+
+describe('настройки входа ChatGPT', () => {
+  it('host id — только urn:uuid v4; мусор отбрасывается; отметка предупреждения — только true', () => {
+    const id = 'urn:uuid:0b6f3f0e-1111-4222-8333-944455556666';
+    expect(sanitizeSettings({ chatgptHostId: id }).chatgptHostId).toBe(id);
+    for (const bad of ['0b6f3f0e-1111-4222-8333-944455556666', 'urn:uuid:x', 5, 'urn:uuid:0b6f3f0e-1111-1222-8333-944455556666']) {
+      expect(sanitizeSettings({ chatgptHostId: bad }).chatgptHostId, String(bad)).toBeUndefined();
+    }
+    expect(sanitizeSettings({ chatgptNoticeShown: true }).chatgptNoticeShown).toBe(true);
+    expect(sanitizeSettings({ chatgptNoticeShown: 'да' }).chatgptNoticeShown).toBeUndefined();
   });
 });

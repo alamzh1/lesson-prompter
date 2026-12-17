@@ -71,55 +71,11 @@ describe('TranscriptStore', () => {
     expect(store.all()[0]!.text).toBe('текст');
   });
 
-  it('lastStudentQuestion: последний вопрос ученика, реплики преподавателя и утверждения не считаются', () => {
-    const { store } = setup();
-    expect(store.lastStudentQuestion()).toBeNull();
-    store.add(reply('s1', 100 * MIN + 1, 'Сколько будет два плюс два?'));
-    store.add(reply('s2', 100 * MIN + 2, 'Понятно, спасибо.'));
-    store.add(reply('t1', 100 * MIN + 3, 'А почему так?', 'teacher'));
-    expect(store.lastStudentQuestion()?.id).toBe('s1');
-    store.add(reply('s3', 100 * MIN + 4, 'What is a fraction?'));
-    expect(store.lastStudentQuestion()?.id).toBe('s3');
-  });
-
-  it('lastStudentQuestion без знака вопроса: по начальному вопросительному слову', () => {
-    const { store } = setup();
-    store.add(reply('s1', 100 * MIN + 1, 'как решить это уравнение'));
-    expect(store.lastStudentQuestion()?.id).toBe('s1');
-    store.add(reply('s2', 100 * MIN + 2, 'Какао остыло.'));
-    expect(store.lastStudentQuestion()?.id).toBe('s1');
-    store.add(reply('s3', 100 * MIN + 3, 'why does it work'));
-    expect(store.lastStudentQuestion()?.id).toBe('s3');
-  });
-
-  it('G02: вопрос с «а / ну» в начале и просьба «расскажите» — тоже вопрос ученика', () => {
-    const { store } = setup();
-    store.add(reply('s1', 100 * MIN + 1, 'а почему дробь не сокращается'));
-    expect(store.lastStudentQuestion()?.id).toBe('s1');
-    store.add(reply('s2', 100 * MIN + 2, 'ну понятно'));
-    expect(store.lastStudentQuestion()?.id).toBe('s1');
-    store.add(reply('s3', 100 * MIN + 3, 'Расскажите ещё раз про знаменатель'));
-    expect(store.lastStudentQuestion()?.id).toBe('s3');
-  });
-
-  it('«так как …», «ну что ж», «ну что, начнём» — не вопрос ученика', () => {
-    const { store } = setup();
-    store.add(reply('s1', 100 * MIN + 1, 'почему дробь не сокращается'));
-    store.add(reply('s2', 100 * MIN + 2, 'так как знаменатель общий'));
-    store.add(reply('s3', 100 * MIN + 3, 'ну что ж'));
-    store.add(reply('s4', 100 * MIN + 4, 'ну что, начнём'));
-    expect(store.lastStudentQuestion()?.id).toBe('s1');
-  });
-
-  it('вопрос старше 30 минут не возвращается, clear очищает', () => {
+  it('clear очищает', () => {
     const { store, at } = setup();
-    store.add(reply('s1', 100 * MIN, 'Почему?'));
-    at(131 * MIN);
-    expect(store.lastStudentQuestion()).toBeNull();
     at(100 * MIN);
     store.add(reply('s2', 100 * MIN, 'Почему?'));
     store.clear();
     expect(store.all()).toEqual([]);
-    expect(store.lastStudentQuestion()).toBeNull();
   });
 });

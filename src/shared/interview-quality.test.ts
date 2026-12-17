@@ -1,26 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { emptyCandidate, type CandidateProfile } from './interview';
-import { checkReply, META_PATTERNS, transliterate } from './interview-quality';
+import { checkReply, META_PATTERNS } from './interview-quality';
 
-const derufa = (): CandidateProfile => ({
-  ...emptyCandidate(),
-  experience: [{ company: 'DERUFA', role: 'Менеджер продукта', period: '2021–2024', duties: 'бэклог', results: 'рост конверсии на 12%' }],
-});
+// Профиля больше нет: факты лежат в конспекте, а он приходит в sources вместе с разговором.
+const notes = 'DERUFA, менеджер продукта, 2021–2024: бэклог, рост конверсии на 12%';
 const question = 'расскажите как вы согласовывали приоритеты в деруфе';
-const check = (raw: string, q = question, candidate = derufa(), sources = '') => checkReply(raw, q, candidate, sources);
-
-describe('transliterate', () => {
-  it('кириллица в латиницу, нижний регистр', () => {
-    expect(transliterate('Деруфа')).toBe('derufa');
-    expect(transliterate('DERUFA')).toBe('derufa');
-    expect(transliterate('Щука и ёж')).toBe('schuka i ezh');
-  });
-});
+const check = (raw: string, q = question, sources = notes) => checkReply(raw, q, sources);
 
 describe('checkReply: обычный ответ', () => {
   it('реплика без замечаний проходит как есть', () => {
     const r = check('В DERUFA я собирал запросы команд и раз в две недели согласовывал бэклог с руководителем.');
-    expect(r).toEqual({ text: 'В DERUFA я собирал запросы команд и раз в две недели согласовывал бэклог с руководителем.', insufficient: false, meta: false, missingCompany: null, unsupportedNumbers: [] });
+    expect(r).toEqual({ text: 'В DERUFA я собирал запросы команд и раз в две недели согласовывал бэклог с руководителем.', insufficient: false, meta: false, unsupportedNumbers: [] });
   });
 
   it('кавычки вокруг ответа снимаются', () => {
@@ -55,6 +44,8 @@ describe('checkReply: мета-комментарии вместо реплик�
     'Вопрос HR касается приоритизации.',
     'Кандидату стоит упомянуть DERUFA.',
     'Готовая реплика: я вёл бэклог.',
+    'Как ИИ, я не знаю вашего опыта.',
+    'Как языковая модель, я не могу этого знать.',
   ])('«%s» — meta', (raw) => {
     expect(check(raw).meta).toBe(true);
   });
@@ -72,31 +63,17 @@ describe('checkReply: мета-комментарии вместо реплик�
   });
 });
 
-describe('checkReply: компания из вопроса', () => {
-  it('вопрос про «деруфе», ответ без DERUFA — missingCompany', () => {
-    expect(check('Я собирал запросы команд и согласовывал бэклог.').missingCompany).toBe('DERUFA');
-  });
-
-  it('«деруфа» в ответе русскими буквами совпадает с DERUFA', () => {
-    expect(check('В Деруфе я собирал запросы команд.').missingCompany).toBeNull();
-    expect(check('В деруфа я собирал запросы.').missingCompany).toBeNull();
-  });
-
-  it('вопрос не про компанию — без замечания', () => {
-    expect(check('Я собирал запросы команд.', 'расскажите о себе').missingCompany).toBeNull();
-  });
-});
-
 describe('checkReply: числа без источника', () => {
-  it('«на 40%», которого нет ни в профиле, ни в источниках', () => {
+  it('«на 40%», которого нет ни в конспекте, ни в разговоре', () => {
     const r = check('В DERUFA я поднял конверсию на 40%.');
     expect(r.unsupportedNumbers).toEqual(['40%']);
   });
 
-  it('число из профиля или из источников не флагуется', () => {
+  it('число из конспекта, разговора или вопроса не флагуется', () => {
     expect(check('В DERUFA я поднял конверсию на 12%.').unsupportedNumbers).toEqual([]);
     expect(check('В DERUFA я работал с 2021 года.').unsupportedNumbers).toEqual([]);
-    expect(check('В DERUFA бюджет был 1 500 000 рублей.', question, derufa(), 'Резюме: бюджет 1 500 000').unsupportedNumbers).toEqual([]);
+    expect(check('В DERUFA бюджет был 1 500 000 рублей.', question, `${notes}\nСобеседник: бюджет 1 500 000`).unsupportedNumbers).toEqual([]);
+    expect(check('Команда была из 7 человек.', 'у вас было 7 человек в команде').unsupportedNumbers).toEqual([]);
     expect(check('В DERUFA бюджет был 2 000 000 рублей.').unsupportedNumbers).toEqual(['2 000 000']);
   });
 });

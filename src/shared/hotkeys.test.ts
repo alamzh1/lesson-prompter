@@ -48,13 +48,13 @@ describe('effectiveHotkeys и повторы', () => {
     expect(effectiveHotkeys(undefined, true)).toEqual(HOTKEYS);
   });
   it('своя комбинация заменяет умолчание, пустая отключает действие, мусор игнорируется', () => {
-    const map = effectiveHotkeys({ toggle: 'cmdorctrl+alt+h', clickThrough: '', next: 7, previous: 'Shift+A' }, true);
+    const map = effectiveHotkeys({ toggle: 'cmdorctrl+alt+h', clickThrough: '', scrollUp: 7, scrollDown: 'Shift+A' }, true);
     expect(map.toggle).toBe('CommandOrControl+Alt+H');
     expect(map.clickThrough).toBe('');
-    expect(map.next).toBe(HOTKEYS.next);
-    expect(map.previous).toBe(HOTKEYS.previous);
+    expect(map.scrollUp).toBe(HOTKEYS.scrollUp);
+    expect(map.scrollDown).toBe(HOTKEYS.scrollDown);
   });
-  it('переключатель «стрелки» отключает ровно четыре действия со стрелками', () => {
+  it('переключатель «стрелки» отключает ровно действия со стрелками (прокрутку)', () => {
     const map = effectiveHotkeys({}, false);
     for (const id of HOTKEY_IDS) expect(map[id] === '', id).toBe(ARROW_HOTKEYS.includes(id));
     expect(ARROW_HOTKEYS.map((id) => HOTKEYS[id]).every((c) => /(Left|Right|Up|Down)$/.test(c))).toBe(true);

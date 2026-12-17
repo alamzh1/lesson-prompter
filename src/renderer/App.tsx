@@ -1,19 +1,17 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { CHECK_FILL_COLOR, rgbToCss } from '../shared/check-colors';
 import { AudioErrors, RecordIndicator } from './AudioControl';
-import { ContextLine, SessionStrip } from './SessionStrip';
+import { SessionStrip } from './SessionStrip';
 import { InterviewPanel, requestInterview } from './InterviewPanel';
-import { ModeSwitch } from './ModeSwitch';
-import { phaseText } from './interview-view';
 import { hk } from './hotkey-labels';
-import type { AppTab, CheckResult, HintRecord, HotkeyAction, StartupNotice } from '../shared/ipc';
+import type { AppTab, CheckResult, HotkeyAction, StartupNotice } from '../shared/ipc';
 import { FONT_SIZE_DEFAULT, FONT_SIZE_MAX, FONT_SIZE_MIN, FONT_SIZE_STEP, SCROLL_STEP_PX, clampFontSize } from '../shared/notes';
-import { renderMarkdown } from './markdown';
 import { NotesTab, type NotesHandle } from './NotesTab';
 import { connectStore, useAppStore } from './store';
-import { hintErrorText, hotkeyLabel, reasonText, screenSkippedText, strings } from './strings';
+import { hotkeyLabel, reasonText, strings } from './strings';
 import { DEFAULT_STT_PROVIDER } from '../shared/stt';
 import { speechNotice, statusText } from './status-line';
+import { answerSourceLabel } from '../shared/answer-source';
 import { Tooltip } from './Tooltip';
 import { Wizard } from './Wizard';
 import { TranscriptPanel } from './TranscriptPanel';
@@ -110,10 +108,13 @@ function CheckPanel({ check, onClose }: { check: CheckResult | null; onClose(): 
 
 function WelcomePanel({ onClose }: { onClose(): void }) {
   const provider = useAppStore((s) => s.settings?.sttProvider) ?? DEFAULT_STT_PROVIDER;
+  // Куда уходит текст и снимок — по выбранному источнику ответов (версия 5).
+  const source = useAppStore((s) => s.settings?.answer.source) ?? 'chatgpt';
+  const cloud = source === 'anthropic' ? strings.welcome.cloud : source === 'openai' ? strings.welcome.cloudOpenai : strings.welcome.cloudChatgpt;
   return (
     <section className="sheet" data-testid="welcome" role="dialog" aria-label={strings.welcome.label}>
       <h2>{strings.welcome.title}</h2>
-      <p>{strings.welcome.cloud}</p>
+      <p data-testid="welcome-cloud">{cloud}</p>
       <p data-testid="welcome-speech">{speechNotice(provider)}</p>
       <p>{strings.welcome.students}</p>
       <button className="button-primary" data-testid="welcome-ok" autoFocus onClick={onClose}>
@@ -161,69 +162,6 @@ function StartupNoticeLine({ notice, onClose }: { notice: StartupNotice; onClose
   );
 }
 
-function Skeleton() {
-  return (
-    <div className="skeleton" data-testid="answer-skeleton" aria-hidden>
-      <span />
-      <span />
-      <span />
-    </div>
-  );
-}
-
-function Answer({ hint, onRetry }: { hint: HintRecord | null; onRetry(hint: HintRecord): void }) {
-  const html = useMemo(() => (hint?.text ? renderMarkdown(hint.text) : ''), [hint?.text]);
-  if (!hint) {
-    return (
-      <p className="answer-empty" data-testid="answer-empty">
-        {strings.chat.empty(hk('focusInput'))}
-      </p>
-    );
-  }
-  return (
-    <>
-      <p className="answer-question" data-testid="answer-question">
-        {hint.origin === 'student' && <span className="badge">{strings.chat.fromStudent}</span>}
-        {hint.origin === 'auto' && <span className="badge">{strings.chat.autoBadge}</span>}
-        {hint.question}
-      </p>
-      <ContextLine hint={hint} />
-      {hint.status === 'pending' && <Skeleton />}
-      {html && <div className="markdown" data-testid="answer-text" dangerouslySetInnerHTML={{ __html: html }} />}
-      {hint.status === 'cancelled' && (
-        <p className="mark" data-testid="answer-cancelled">
-          {strings.chat.cancelledMark}
-        </p>
-      )}
-      {hint.truncated && (
-        <p className="mark" data-testid="answer-truncated">
-          {strings.chat.truncatedMark}
-        </p>
-      )}
-      {hint.screenSkipped && (
-        <p className="mark" data-testid="answer-no-screen">
-          {screenSkippedText(hint.screenSkipped, isMac)}
-        </p>
-      )}
-      {hint.status === 'error' && hint.error && (
-        <div className="answer-error" data-testid="answer-error">
-          <p>{hintErrorText(hint.error)}</p>
-          <div className="row">
-            <button className="button-quiet" data-testid="retry" onClick={() => onRetry(hint)}>
-              {strings.buttons.retry}
-            </button>
-            {(hint.error.code === 'no-key' || hint.error.code === 'bad-key' || hint.error.code === 'bad-request') && (
-              <button className="button-quiet" data-testid="error-settings" onClick={() => void window.api.openSettings()}>
-                {strings.buttons.settings}
-              </button>
-            )}
-          </div>
-        </div>
-      )}
-    </>
-  );
-}
-
 function HintBar({ onDismiss }: { onDismiss(): void }) {
   const items: [string, string][] = [
     [hk('focusInput'), strings.chat.hintBar.focus],
@@ -252,14 +190,10 @@ export function App() {
   const setToast = useAppStore((s) => s.setToast);
   const settings = useAppStore((s) => s.settings);
   const setSettings = useAppStore((s) => s.setSettings);
-  const hints = useAppStore((s) => s.hints);
-  const viewing = useAppStore((s) => s.viewing);
   const draft = useAppStore((s) => s.draft);
   const setDraft = useAppStore((s) => s.setDraft);
   const sheet = useAppStore((s) => s.sheet);
   const setSheet = useAppStore((s) => s.setSheet);
-  const clearHints = useAppStore((s) => s.clearHints);
-  const page = useAppStore((s) => s.page);
   const tab = useAppStore((s) => s.tab);
   const setTab = useAppStore((s) => s.setTab);
   const session = useAppStore((s) => s.session);
@@ -279,26 +213,17 @@ export function App() {
 
   useEffect(() => connectStore(), []);
 
-  const newest = hints.at(-1) ?? null;
-  const index = viewing ?? hints.length - 1;
-  const shown = hints[index] ?? null;
-  const generating = newest?.status === 'pending' || newest?.status === 'streaming';
-  const interviewMode = settings?.mode === 'interview';
   const interviewPhase = useAppStore((s) => s.interview?.phase ?? 'waiting');
+  const lastAnswer = useAppStore((s) => s.interview?.answer ?? null);
+  const generating = interviewPhase === 'generating';
 
+  // Ответ только по нажатию: кнопка, Enter в поле, Cmd+Shift+Enter. Пустое поле — последняя реплика собеседника, решает main.
   const send = (text: string = useAppStore.getState().draft) => {
     setDraft('');
-    if (useAppStore.getState().settings?.mode === 'interview') {
-      // Пустое поле — последний вопрос интервьюера; отказ main не должен съесть введённый текст.
-      const question = text.trim();
-      void requestInterview(question ? { question } : {}).then((accepted) => {
-        if (!accepted && question && !useAppStore.getState().draft) setDraft(text);
-      });
-      return;
-    }
-    // Что делать с пустым полем и снимком, решает main: там расшифровка и захват. null — запрос не принят, текст возвращается.
-    void window.api.hintRequest({ question: text.trim() }).then((hintId) => {
-      if (hintId === null && !useAppStore.getState().draft) setDraft(text);
+    const question = text.trim();
+    // Отказ main не должен съесть введённый текст.
+    void requestInterview(question ? { question } : {}).then((accepted) => {
+      if (!accepted && question && !useAppStore.getState().draft) setDraft(text);
     });
   };
 
@@ -370,12 +295,6 @@ export function App() {
       case 'ask-text':
         send();
         break;
-      case 'previous':
-        page(-1);
-        break;
-      case 'next':
-        page(1);
-        break;
       case 'scroll-up':
         if (onNotes) notesRef.current?.scrollBy(-SCROLL_STEP_PX);
         else answer?.scrollBy({ top: -SCROLL_STEP_PX });
@@ -412,10 +331,11 @@ export function App() {
   });
   useEffect(() => window.api.onHotkey((action) => hotkeyHandler.current(action)), []);
 
-  // Другой ответ читается сначала; во время потока окно не прыгает, начало ответа остаётся на виду.
+  // Новый ответ читается сначала; во время потока окно не прыгает, начало ответа остаётся на виду.
+  const answerId = lastAnswer?.answerId;
   useEffect(() => {
     answerRef.current?.scrollTo({ top: 0 });
-  }, [shown?.hintId]);
+  }, [answerId]);
 
   const closeWelcome = () => {
     void window.api.setSettings({ welcomeShown: true }).then((next) => {
@@ -464,11 +384,6 @@ export function App() {
       setToast(result.ok ? strings.exported(result.name) : strings.exportFailed[result.error]);
       setTimeout(() => setToast(null), EXPORT_TOAST_MS);
     });
-  };
-
-  const endSession = () => {
-    void window.api.hintEndSession();
-    clearHints();
   };
 
   const dismissHintBar = () => {
@@ -524,7 +439,7 @@ export function App() {
         data-testid="question"
         rows={1}
         value={draft}
-        placeholder={interviewMode ? strings.interview.placeholder : compact ? strings.chat.placeholderCompact : strings.chat.placeholder}
+        placeholder={compact ? strings.chat.placeholderCompact : strings.chat.placeholder}
         aria-label={strings.chat.inputLabel}
         spellCheck={false}
         onChange={(event) => setDraft(event.target.value)}
@@ -556,19 +471,23 @@ export function App() {
       {compact && <SessionStrip composer={composer} isMac={isMac} />}
 
       <header className="topbar">
-        <ModeSwitch />
         <div className="tabs" role="tablist" aria-label={strings.tabs.label}>
           {(['notes', 'hints'] as const).map((id) => (
             <Tooltip key={id} text={strings.tabs.tip(hk(id === 'notes' ? 'tabNotes' : 'tabHints'))}>
               <button className={`tab${tab === id ? ' tab-active' : ''}`} role="tab" aria-selected={tab === id} data-testid={`tab-${id}`} onClick={() => switchTab(id)}>
-                {id === 'hints' && interviewMode ? strings.interview.tab : strings.tabs[id]}
+                {strings.tabs[id]}
               </button>
             </Tooltip>
           ))}
         </div>
         <span className="status" data-testid="status" role="status">
-          {interviewMode && !windowState.clickThrough && !toast ? phaseText(interviewPhase) : statusText({ hint: generating ? newest : shown, clickThroughText: windowState.clickThrough ? strings.clickThroughOn(hk('clickThrough')) : null, toast, phase: audio?.phase ?? null, provider: stt?.provider })}
+          {statusText({ answer: lastAnswer, clickThroughText: windowState.clickThrough ? strings.clickThroughOn(hk('clickThrough')) : null, toast, phase: audio?.phase ?? null, provider: stt?.provider, source: settings?.answer.source })}
         </span>
+        {settings && (
+          <span className={`answer-source muted${settings.answer.ready ? '' : ' answer-source-off'}`} data-testid="answer-source" data-ready={settings.answer.ready}>
+            {answerSourceLabel(settings.answer)}
+          </span>
+        )}
         {!compact && <RecordIndicator />}
         <Indicator check={check} />
         <Tooltip text={`${strings.font.smallerTip}. ${strings.font.current(fontSize)}`}>
@@ -609,16 +528,9 @@ export function App() {
       </header>
 
       <nav className="actions" hidden={tab !== 'hints'}>
-        {!interviewMode && (
-        <Tooltip text={strings.tips.endSession}>
-          <button className="button-action" data-testid="end-session" onClick={endSession}>
-            {strings.buttons.endSession}
-          </button>
-        </Tooltip>
-        )}
-        <Tooltip text={interviewMode ? strings.interview.tips.generate(hk('askText')) : strings.tips.ask(hk('askText'))}>
+        <Tooltip text={strings.tips.ask(hk('askText'))}>
           <button className="button-action" data-testid="ask-action" onClick={() => send()}>
-            {interviewMode ? strings.interview.buttons.generate : strings.buttons.ask} <kbd>{hk('askText')}</kbd>
+            {strings.buttons.ask} <kbd>{hk('askText')}</kbd>
           </button>
         </Tooltip>
         <Tooltip text={strings.tips.exportLesson}>
@@ -626,9 +538,9 @@ export function App() {
             {strings.buttons.exportLesson}
           </button>
         </Tooltip>
-        {!interviewMode && generating && newest && (
+        {generating && (
           <Tooltip text={strings.tips.stop(hk('cancel'))}>
-            <button className="button-action button-stop" data-testid="stop" onClick={() => void window.api.hintCancel(newest.hintId)}>
+            <button className="button-action button-stop" data-testid="stop" onClick={() => void window.api.interviewCancel()}>
               {strings.buttons.stop} <kbd>{hk('cancel')}</kbd>
             </button>
           </Tooltip>
@@ -644,38 +556,13 @@ export function App() {
       {!compact && tab === 'hints' && settings && !settings.hintBarDismissed && <HintBar onDismiss={dismissHintBar} />}
 
       <div className="hints-body" hidden={compact ? !session.answerOpen : tab !== 'hints'}>
-        {interviewMode ? (
-          <div className="hints-main">
-            <div className="answer" ref={answerRef} data-testid="answer" data-state={interviewPhase} tabIndex={0} aria-label={strings.interview.replyLabel}>
-              {!compact && tab === 'hints' && hotkeyWarnings}
-              <InterviewPanel onGenerate={() => send()} />
-            </div>
-          </div>
-        ) : (
         <div className="hints-main">
-          <div className="answer" ref={answerRef} data-testid="answer" data-state={shown?.status ?? 'empty'} tabIndex={0} aria-label={strings.chat.answerLabel}>
+          <div className="answer" ref={answerRef} data-testid="answer" data-state={interviewPhase} tabIndex={0} aria-label={strings.interview.replyLabel}>
             {!compact && tab === 'hints' && hotkeyWarnings}
-            <Answer hint={shown} onRetry={(hint) => send(hint.question)} />
+            <InterviewPanel onGenerate={() => send()} />
           </div>
-
-          <footer className="pager">
-            <Tooltip text={strings.tips.previous(hk('previous'))}>
-              <button className="button-action" data-testid="previous" disabled={index <= 0} onClick={() => page(-1)}>
-                {strings.buttons.previous} <kbd>{hk('previous')}</kbd>
-              </button>
-            </Tooltip>
-            <span className="pager-position" data-testid="position">
-              {hints.length > 0 ? strings.chat.position(index + 1, hints.length) : ''}
-            </span>
-            <Tooltip text={strings.tips.next(hk('next'))}>
-              <button className="button-action" data-testid="next" disabled={index >= hints.length - 1} onClick={() => page(1)}>
-                {strings.buttons.next} <kbd>{hk('next')}</kbd>
-              </button>
-            </Tooltip>
-          </footer>
         </div>
-        )}
-        {!compact && !interviewMode && <TranscriptPanel />}
+        {!compact && <TranscriptPanel />}
       </div>
 
       {notice && !compact && <StartupNoticeLine notice={notice} onClose={() => setNotice(null)} />}

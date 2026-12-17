@@ -9,7 +9,9 @@ export interface SessionPermissions {
 
 /**
  * Сессия окон работает без сети: любой внешний запрос отменяется, разрешения браузера не выдаются.
- * Запрос к Anthropic идёт из main своим fetch и через эту сессию не проходит; адрес зашит в anthropic-provider.
+ * Запросы ответов (api.anthropic.com, api.openai.com) и входа ChatGPT (auth.openai.com) идут из main своим fetch
+ * и через эту сессию не проходят; адреса зашиты в anthropic-provider, openai-provider и chatgpt/pkce, подставные —
+ * только в тестовом запуске. Системный браузер открывается только через chatgpt/external.ts.
  * Единственное исключение из запрета — звук в отдельной сессии окна захвата.
  */
 export function lockDownSession(ses: Session = session.defaultSession, permissions: SessionPermissions = {}): void {

@@ -30,7 +30,7 @@ export interface Launched {
   page: Page;
 }
 
-export async function launch(dataDir: string, options: { seam?: boolean; apiBase?: string; sttBase?: string; openaiBase?: string; args?: string[] } = {}): Promise<Launched> {
+export async function launch(dataDir: string, options: { seam?: boolean; apiBase?: string; sttBase?: string; openaiBase?: string; authBase?: string; args?: string[] } = {}): Promise<Launched> {
   const env: Record<string, string> = { ...(process.env as Record<string, string>) };
   // Редакторы и агенты на Electron оставляют эту переменную: с ней Electron стартует как голый Node.
   delete env.ELECTRON_RUN_AS_NODE;
@@ -44,6 +44,9 @@ export async function launch(dataDir: string, options: { seam?: boolean; apiBase
   else delete env.LP_STT_BASE;
   if (options.openaiBase) env.LP_OPENAI_BASE = options.openaiBase;
   else delete env.LP_OPENAI_BASE;
+  // Подставной вход ChatGPT: без него тест не может дойти до настоящего auth.openai.com (браузер всё равно подменён швом).
+  if (options.authBase) env.LP_OPENAI_AUTH_BASE = options.authBase;
+  else delete env.LP_OPENAI_AUTH_BASE;
   // Подставной пароль Chromium: тесты не трогают настоящую связку ключей и не вызывают её окно.
   const app = await electron.launch({ args: [ROOT, `--user-data-dir=${dataDir}`, '--use-mock-keychain', ...(options.args ?? [])], env });
   const page = await app.firstWindow();

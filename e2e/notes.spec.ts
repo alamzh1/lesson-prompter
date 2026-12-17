@@ -65,7 +65,7 @@ const openPlan = async () => {
   return path;
 };
 
-test('вкладки: Cmd+Shift+1/2 и кнопки; пустое состояние просит открыть файл', async () => {
+test('вкладки: Cmd+Shift+1/2 и кнопки; пустое состояние объясняет, что положить, и даёт «Открыть файл» и «Вставить текст»', async () => {
   await expect(id('answer')).toBeVisible();
   await expect(notes()).toBeHidden();
   await hotkey(HOTKEYS.tabNotes);
@@ -74,6 +74,11 @@ test('вкладки: Cmd+Shift+1/2 и кнопки; пустое состоян
   await expect(id('tab-notes')).toHaveAttribute('aria-selected', 'true');
   await expect(notes()).toHaveAttribute('data-state', 'empty');
   await expect(id('notes-empty')).toContainText(strings.notes.empty);
+  await expect(id('notes-empty')).toContainText(strings.notes.emptyWhat);
+  await expect(id('tab-notes')).toHaveText(strings.tabs.notes);
+  await expect(id('notes-open')).toBeVisible();
+  await expect(id('notes-paste')).toBeVisible();
+  await expect(id('notes-empty-open')).toBeVisible();
   await expect(id('notes-edit')).toBeDisabled();
   await expect(id('teleprompter-toggle')).toBeDisabled();
 
@@ -87,6 +92,46 @@ test('вкладки: Cmd+Shift+1/2 и кнопки; пустое состоян
   await app.close();
   await start();
   await expect(notes()).toBeVisible();
+});
+
+test('«Вставить текст»: редактор, набранное само ложится в userData/notes/Конспект ДД.ММ ЧЧ-ММ.md, есть в недавних и идёт в ответ', async () => {
+  const server: FakeAnthropic = await startFakeAnthropic();
+  try {
+    await app.close();
+    await start({ apiBase: server.url });
+    expect(await page.evaluate(() => window.api.saveApiKey('sk-e2e-fake-key-MARKER-0123456789'))).toEqual({ ok: true });
+    await hotkey(HOTKEYS.tabNotes);
+    await id('notes-paste').click();
+    await expect(editor()).toBeFocused();
+    await expect(notes()).toHaveAttribute('data-state', 'edit');
+    const name = (await page.evaluate(() => window.api.notesState())).name ?? '';
+    expect(name).toMatch(/^Конспект \d\d\.\d\d \d\d-\d\d\.md$/);
+    await editor().fill('Я преподаю химию, 8 класс. ВСТАВКА-МЕТКА');
+    const path = join(data, 'notes', name);
+    await expect.poll(() => readFileSync(path, 'utf8')).toBe('Я преподаю химию, 8 класс. ВСТАВКА-МЕТКА');
+    await expect(id('notes-save-state')).toHaveText(strings.notes.saved);
+    expect((await page.evaluate(() => window.api.notesRecent())).map((r) => r.name)).toContain(name);
+
+    server.queue({ chunks: ['Ответ'] });
+    await id('question').fill('вопрос');
+    await id('question').press('Enter');
+    await expect.poll(() => server.requests.length).toBe(1);
+    expect(JSON.stringify(server.requests[0]?.body)).toContain('ВСТАВКА-МЕТКА');
+  } finally {
+    await server.close();
+  }
+});
+
+test('«Вставить текст» больше 1 МБ: та же ошибка too-large, текст в редакторе не теряется, на диск не ушёл', async () => {
+  await hotkey(HOTKEYS.tabNotes);
+  await id('notes-paste').click();
+  await expect(editor()).toBeVisible();
+  const name = (await page.evaluate(() => window.api.notesState())).name ?? '';
+  const big = 'я'.repeat(600 * 1024);
+  await page.evaluate((text) => window.api.notesEdit(text), big);
+  await expect(id('notes-save-error')).toHaveText(strings.notes.saveErrors['too-large']);
+  expect((await page.evaluate(() => window.api.notesState())).text).toHaveLength(big.length);
+  expect(readFileSync(join(data, 'notes', name), 'utf8')).toBe('');
 });
 
 test('хоткей вкладки показывает скрытое окно', async () => {
@@ -507,10 +552,10 @@ test('после падения ответы чата тоже на месте',
     server.queue({ chunks: ['Ответ до падения'] });
     await id('question').fill('вопрос');
     await id('question').press('Enter');
-    await expect(id('answer-text')).toContainText('Ответ до падения');
+    await expect(id('interview-reply')).toContainText('Ответ до падения');
     await seam(app, (s) => s.crashRenderer());
     await expect.poll(restarts).toBe(1);
-    await expect.poll(() => inWindow<string | undefined>(`${q('answer-text')}?.textContent`), { timeout: 15_000 }).toContain('Ответ до падения');
+    await expect.poll(() => inWindow<string | undefined>(`${q('interview-reply')}?.textContent`), { timeout: 15_000 }).toContain('Ответ до падения');
   } finally {
     await server.close();
   }
@@ -539,7 +584,7 @@ test('чат с вкладки «Конспект»: вопрос уходит �
     await id('question').fill('вопрос');
     await id('question').press('Enter');
     await expect(id('answer')).toBeVisible();
-    await expect(id('answer-text')).toContainText('Ответ на вопрос');
+    await expect(id('interview-reply')).toContainText('Ответ на вопрос');
     await hotkey(HOTKEYS.tabNotes);
     await expect(view().locator('h1')).toHaveText('План');
 

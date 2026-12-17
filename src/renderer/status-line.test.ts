@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import type { AudioPhase } from '../shared/audio';
-import type { HintRecord } from '../shared/ipc';
+import type { InterviewAnswer } from '../shared/ipc';
 import { listenTip, speechNotice, statusText, soundTestNotice, transcriptEmptyText, vocabularyNote } from './status-line';
 import { setLanguage, strings } from './strings';
 
-const hint = (status: HintRecord['status'], error?: string) => ({ status, error }) as unknown as HintRecord;
-const base = (phase: AudioPhase | null, h: HintRecord | null = null) => ({ hint: h, clickThroughText: null, toast: null, phase });
+type Answer = Pick<InterviewAnswer, 'status' | 'text' | 'error'>;
+const answer = (status: Answer['status'], text = 'Фраза', error?: Answer['error']): Answer => ({ status, text, ...(error ? { error } : {}) });
+const base = (phase: AudioPhase | null, a: Answer | null = null) => ({ answer: a, clickThroughText: null, toast: null, phase });
 
 afterEach(() => setLanguage('ru'));
 
@@ -17,20 +18,26 @@ describe('строка статуса', () => {
   });
 
   it('обрыв связи — переподключение, а не «Готово»; вернулась связь — снова «Слушаю…»', () => {
-    const done = hint('done');
+    const done = answer('done');
     expect(statusText(base('reconnecting', done))).toBe('Переподключение…');
     expect(statusText(base('listening', done))).toBe('Слушаю…');
   });
 
   it('«Думаю…», «Отвечаю…» и ошибка сети главнее «Слушаю…»', () => {
-    expect(statusText(base('listening', hint('pending')))).toBe(strings.chat.thinking);
-    expect(statusText(base('listening', hint('streaming')))).toBe(strings.chat.streaming);
-    expect(statusText(base('listening', hint('error', 'network')))).not.toBe('Слушаю…');
-    expect(statusText(base('listening', hint('error', 'network')))).not.toBe('');
+    expect(statusText(base('listening', answer('streaming', '')))).toBe(strings.chat.thinking);
+    expect(statusText(base('listening', answer('streaming')))).toBe(strings.chat.streaming);
+    expect(statusText(base('listening', answer('error', '', 'network')))).toBe(strings.errors.network);
+  });
+
+  it('текст ошибки называет выбранный источник: OpenAI, а не Anthropic', () => {
+    expect(statusText({ ...base(null, answer('error', '', 'network')), source: 'openai' })).toBe('Нет связи с OpenAI. Проверьте интернет и нажмите «Повторить».');
+    expect(statusText({ ...base(null, answer('error', '', 'refused')), source: 'chatgpt' })).toBe('ChatGPT отказался отвечать на этот вопрос. Попробуйте сформулировать иначе.');
+    expect(statusText({ ...base(null, answer('error', '', 'signed-out')), source: 'chatgpt' })).toBe('Вход в ChatGPT истёк — войдите снова: настройки, раздел «Ответы».');
   });
 
   it('после конца прослушивания «Слушаю…» не остаётся', () => {
-    expect(statusText(base('off', hint('done')))).toBe(strings.chat.ready);
+    expect(statusText(base('off', answer('done')))).toBe(strings.chat.ready);
+    expect(statusText(base('off', answer('cancelled')))).toBe(strings.chat.cancelled);
     expect(statusText(base('off'))).toBe('');
     expect(statusText(base(null))).toBe('');
     expect(statusText(base('error'))).toBe('');

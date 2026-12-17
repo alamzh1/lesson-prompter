@@ -6,8 +6,8 @@ export interface LlmMessage {
   imageJpegBase64?: string;
 }
 
+/** Учётку подставляет роутер источника: в запросе её нет, и в журнал или тест с запросом она не попадёт. */
 export interface LlmRequest {
-  apiKey: string;
   model: string;
   maxTokens: number;
   system: string;
@@ -21,6 +21,14 @@ export interface LlmRequest {
 export interface LlmResult {
   /** Ответ упёрся в предел длины. */
   truncated: boolean;
+  /** Модель не приняла картинку: текста нет, сервис повторяет запрос без снимка. */
+  imageRejected?: boolean;
+}
+
+/** api-key — ключ (Anthropic в x-api-key, OpenAI в Authorization); bearer — токен входа ChatGPT. */
+export interface LlmCredential {
+  kind: 'api-key' | 'bearer';
+  value: string;
 }
 
 /** Сколько токенов насчитал сервер. У оборванного ответа выход оценён по тексту: сервер шлёт его только в конце. */
@@ -32,7 +40,7 @@ export interface LlmUsage {
 }
 
 export interface LlmProvider {
-  stream(req: LlmRequest, signal: AbortSignal, onText: (t: string) => void, onUsage?: (usage: LlmUsage) => void): Promise<LlmResult>;
+  stream(req: LlmRequest, cred: LlmCredential, signal: AbortSignal, onText: (t: string) => void, onUsage?: (usage: LlmUsage) => void): Promise<LlmResult>;
 }
 
 /** Без текста сервера и причины: сообщение ошибки не должно унести ни заголовки, ни ключ. */

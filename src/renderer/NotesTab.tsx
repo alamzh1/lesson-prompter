@@ -344,6 +344,24 @@ export function NotesTab({ ref, warnings }: { ref: Ref<NotesHandle>; warnings: R
       {!hasNote && (
         <div className="notes-empty" data-testid="notes-empty">
           <p className="notes-empty-title">{strings.notes.empty}</p>
+          <p>{strings.notes.emptyWhat}</p>
+          <div className="row">
+            <button className="button-action" data-testid="notes-empty-open" onClick={() => void window.api.notesPickFile().then(handleOpenResult)}>
+              {strings.notes.emptyOpen}
+            </button>
+            <Tooltip text={strings.notes.pasteTip}>
+              <button
+                className="button-action"
+                data-testid="notes-paste"
+                onClick={() => {
+                  moveFocus.current = 'editor';
+                  void window.api.notesNewText().then(handleOpenResult);
+                }}
+              >
+                {strings.notes.paste}
+              </button>
+            </Tooltip>
+          </div>
           <p className="muted">{strings.notes.emptyHelp(strings.notes.open, `${hk('headingPrevious')} ${hk('headingNext').slice(-1)}`, hk('teleprompter'), hk('markNext'))}</p>
         </div>
       )}

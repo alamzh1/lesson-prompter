@@ -1,9 +1,11 @@
-import { accessSync, chmodSync, constants, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, watch as fsWatch, writeFileSync } from 'node:fs';
+import { accessSync, chmodSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, watch as fsWatch, writeFileSync } from 'node:fs';
 import { basename, dirname, extname, join } from 'node:path';
 import type { NotesConflict, NotesConflictChoice, NotesKind, NotesOpenError, NotesOpenResult, NotesPosition, NotesSaveError, NotesState, RecentNote } from '../../shared/ipc';
 import { NOTES_EXTENSIONS, NOTES_MAX_BYTES, RECENT_NOTES_MAX } from '../../shared/notes';
 import { sanitizePosition, type Settings } from '../window-geometry';
 import { excerptNotes } from './notes-excerpt';
+import { uniqueNotePath } from './profile-note';
+import { journal } from '../journal';
 
 const MAX_MARK_LENGTH = 500;
 const EMPTY_POSITION: NotesPosition = { line: 0, scrollTop: 0, editorScrollTop: 0, cursor: 0 };
@@ -25,6 +27,10 @@ export interface NotesService {
   open(path: string): NotesOpenResult;
   /** Для интерфейса: открывает только то, что уже есть в списке недавних. */
   openRecent(path: string): NotesOpenResult;
+  /** «Вставить текст»: пустой «<base>.md» (или свободное имя рядом) в dir, открыт сразу в режиме правки. */
+  create(dir: string, base: string): NotesOpenResult;
+  /** В недавние первым, не открывая: открытый конспект не меняется. */
+  remember(path: string): void;
   /** При запуске: последний конспект и незаписанные правки. */
   restore(): void;
   save(text: string): NotesState;
@@ -409,8 +415,37 @@ export function createNotesService(deps: NotesDeps): NotesService {
     if (dirty !== wasDirty) emit();
   };
 
+  const create = (dir: string, base: string): NotesOpenResult => {
+    // Текущие правки сначала на диск: если не ложатся, новый конспект их не вытесняет.
+    if (path !== null) {
+      writeCurrent();
+      if (dirty) return { ok: false, error: 'current-unsaved' };
+    }
+    let target: string;
+    try {
+      mkdirSync(dir, { recursive: true });
+      target = uniqueNotePath(dir, base, existsSync);
+      writeFileSync(target, '', { flag: 'wx' });
+    } catch (error) {
+      journal.warn('notes', 'create-failed', errorCode(error) ?? '');
+      return { ok: false, error: 'unreadable' };
+    }
+    const read = readNote(target);
+    if (!read.ok) return read;
+    if (path !== null) persistMemo();
+    // Одно событие сразу с режимом правки: окно ставит курсор в редактор по нему.
+    adopt(read.realPath, read.text, read.stamp);
+    editing = true;
+    emit();
+    return { ok: true, state: state() };
+  };
+
   return {
     open,
+    create,
+    remember: (target) => {
+      settings.update({ recentNotes: [target, ...settings.get().recentNotes.filter((p) => p !== target)].slice(0, RECENT_NOTES_MAX) });
+    },
     openRecent: (target) => (settings.get().recentNotes.includes(target) ? open(target) : { ok: false, error: 'missing' }),
     restore: () => {
       const recovery = readRecovery();

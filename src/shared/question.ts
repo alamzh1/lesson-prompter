@@ -3,24 +3,8 @@
 
 import { MIN_QUESTION_WORDS } from './interview';
 
-// Распознавание ставит «?» не всегда, особенно в начале фразы: страхуемся вопросительными словами.
-const QUESTION_START = /^(как|какой|какая|какое|какие|каков|что|чего|чем|кто|кого|кому|где|куда|откуда|когда|зачем|почему|отчего|сколько|можно ли|правда ли|разве|ли|what|why|how|when|where|who|which|can|could|should|is|are|do|does|did)(?=[\s,]|$)/iu;
-// G02: ученик начинает вопрос с «а», «ну», «скажите» — первое слово уже не вопросительное.
-// «так как» — союз «потому что»: «так» перед «как» частицей не считается.
-const LESSON_PARTICLES = /^(?:(?:а|и|ну|так(?!\s+как(?=[\s,]|$))|хорошо|скажите|скажи)(?:[\s,.!:;—-]+|$))+/iu;
-const LESSON_REQUESTS = /^(расскажи|расскажите|объясни|объясните)(?=[\s,.!?]|$)/iu;
 // «ну что ж», «ну что, начнём» — зачин, а не вопрос.
 const WHAT_IDIOM = /^что(?:[\s,]+ж(?=[\s,.!…]|$)|[\s,]+(?:начн|начин|поехал|давай|продолж|приступ|пойд|идём|идем))/iu;
-
-/** Режим урока: прежнее правило плюс ведущие частицы и просьбы «расскажите, объясните». */
-export function looksLikeQuestion(text: string): boolean {
-  const trimmed = text.trim();
-  if (trimmed.endsWith('?')) return true;
-  const rest = trimmed.replace(LESSON_PARTICLES, '');
-  if (WHAT_IDIOM.test(rest)) return false;
-  if (QUESTION_START.test(trimmed)) return true;
-  return rest !== '' && (QUESTION_START.test(rest) || LESSON_REQUESTS.test(rest));
-}
 
 /** Нижний регистр, без знаков и лишних пробелов; ё = е. Ключ для «на это уже отвечали». */
 export function normalizeQuestion(text: string): string {
@@ -57,12 +41,18 @@ const HR_REQUESTS = new Set([
 ]);
 const PREPOSITIONS = new Set(['в', 'во', 'на', 'с', 'со', 'о', 'об', 'обо', 'по', 'за', 'для', 'из', 'от', 'до', 'при', 'к', 'ко', 'у', 'про', 'через', 'над', 'под', 'перед', 'между', 'без', 'in', 'on', 'at', 'for', 'with', 'about', 'of', 'to', 'from', 'by']);
 
+// G01: «какие-то», «кто-нибудь», «чем угодно», «кое-что» — неопределённые местоимения, а не вопрос.
+// Нормализация съедает дефис, поэтому частица — соседнее слово.
+const INDEFINITE_AFTER = new Set(['то', 'нибудь', 'либо', 'угодно']);
+const indefinite = (list: string[], i: number): boolean => INDEFINITE_AFTER.has(list[i + 1] ?? '') || list[i - 1] === 'кое';
+
 const asksAt = (list: string[], i: number): boolean => {
   const word = list[i];
   if (word === undefined) return false;
-  if (QUESTION_WORDS.has(word) || HR_REQUESTS.has(word)) return true;
+  if (HR_REQUESTS.has(word)) return true;
+  if (QUESTION_WORDS.has(word)) return !indefinite(list, i);
   // «в каком году», «о чём вы»: предлог перед вопросительным словом.
-  if (PREPOSITIONS.has(word) && QUESTION_WORDS.has(list[i + 1] ?? '')) return true;
+  if (PREPOSITIONS.has(word) && QUESTION_WORDS.has(list[i + 1] ?? '') && !indefinite(list, i + 1)) return true;
   // «были ли у вас»: частица «ли» вторым словом.
   return list[i + 1] === 'ли';
 };
@@ -85,8 +75,9 @@ const asksInTail = (list: string[], i: number): boolean => {
   const next = list[i + 1] ?? '';
   // «так как» — союз, за ним вопроса нет.
   if (list[i - 1] === 'так' && word === 'как') return false;
-  if (TAIL_HR_REQUESTS.has(word) || TAIL_QUESTION_WORDS.has(word)) return true;
-  if (PREPOSITIONS.has(word) && (TAIL_AFTER_PREPOSITION.has(next) || TAIL_QUESTION_WORDS.has(next))) return true;
+  if (TAIL_HR_REQUESTS.has(word)) return true;
+  if (TAIL_QUESTION_WORDS.has(word)) return !indefinite(list, i);
+  if (PREPOSITIONS.has(word) && (TAIL_AFTER_PREPOSITION.has(next) || TAIL_QUESTION_WORDS.has(next))) return !indefinite(list, i + 1);
   if (TAIL_BEFORE_YOU.has(word) && YOU.has(next)) return true;
   return next === 'ли';
 };

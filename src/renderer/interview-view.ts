@@ -1,9 +1,9 @@
 import { META_PATTERNS } from '../shared/interview-quality';
-import { END_PAUSE_DEFAULT_MS, END_PAUSE_MAX_MS, END_PAUSE_MIN_MS, MAX_WORK_ENTRIES, longerLength, shorterLength, type WorkEntry } from '../shared/interview';
+import { longerLength, parseAnswer, shorterLength } from '../shared/interview';
 import type { InterviewAnswer, InterviewChunk, InterviewGenerateResult, InterviewPhase, InterviewState, InterviewTimings } from '../shared/ipc';
 import { strings } from './strings';
 
-// Чистая логика панели собеседования: компоненты в vitest не тестируются, поэтому всё решаемое — здесь.
+// Чистая логика панели ответа: компоненты в vitest не тестируются, поэтому всё решаемое — здесь.
 
 /** Только замеренное: незамеренное — прочерк, а не ноль. */
 export function formatLatency(ms: number | null): string {
@@ -69,7 +69,10 @@ const looksMeta = (text: string) => {
 };
 
 export interface ShownReply {
+  /** Фраза: что сказать вслух. */
   text: string;
+  /** Опоры под фразой; модель их не дала — пусто. */
+  supports: string[];
   /** Нехватка данных без реплики — не пустое место, а понятная пометка. */
   noData: boolean;
   /** Поток начался с комментария: текст скрыт, видна фаза «Пишу ответ» — main сам переспросит модель. */
@@ -79,12 +82,18 @@ export interface ShownReply {
 }
 
 export function shownReply(answer: InterviewAnswer | null, revealed = false): ShownReply {
-  const none: ShownReply = { text: '', noData: false, writing: false, metaHidden: false };
+  const none: ShownReply = { text: '', supports: [], noData: false, writing: false, metaHidden: false };
   if (!answer) return none;
-  if (answer.status === 'streaming') return looksMeta(answer.text) ? { ...none, writing: true } : { ...none, text: answer.text };
+  if (answer.status === 'streaming') {
+    if (looksMeta(answer.text)) return { ...none, writing: true };
+    // Маркер нехватки в потоке не показываем: main его вырежет из итога.
+    const { phrase, supports } = parseAnswer(answer.text.replace(STREAM_MARKER, ' '));
+    return { ...none, text: phrase, supports };
+  }
   // Комментарий с маркером нехватки main не повторяет — его и не прячем, пометки скажут остальное.
   if (answer.meta && !answer.insufficient && !revealed) return { ...none, metaHidden: true };
-  return { ...none, text: answer.text, noData: answer.insufficient && answer.text.trim() === '' };
+  const { phrase, supports } = parseAnswer(answer.text);
+  return { ...none, text: phrase, supports, noData: answer.insufficient && phrase === '' };
 }
 
 /** Что показать в превью полоски: начало реплики или название фазы. */
@@ -97,23 +106,4 @@ export function stripPreview(state: InterviewState | null): string {
   if (reply.writing) return phaseText('generating');
   if (reply.text && (state.phase === 'ready' || state.phase === 'generating' || state.phase === 'insufficient')) return reply.text;
   return phaseText(state.phase);
-}
-
-export function clampPauseMs(raw: number): number {
-  if (!Number.isFinite(raw)) return END_PAUSE_DEFAULT_MS;
-  return Math.min(END_PAUSE_MAX_MS, Math.max(END_PAUSE_MIN_MS, Math.round(raw)));
-}
-
-const emptyWork = (): WorkEntry => ({ company: '', role: '', period: '', duties: '', results: '' });
-
-export function addWork(list: WorkEntry[]): WorkEntry[] {
-  return list.length >= MAX_WORK_ENTRIES ? list : [...list, emptyWork()];
-}
-
-export function removeWork(list: WorkEntry[], index: number): WorkEntry[] {
-  return list.filter((_, i) => i !== index);
-}
-
-export function updateWork(list: WorkEntry[], index: number, field: keyof WorkEntry, value: string): WorkEntry[] {
-  return list.map((entry, i) => (i === index ? { ...entry, [field]: value } : entry));
 }

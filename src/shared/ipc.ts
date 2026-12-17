@@ -1,8 +1,9 @@
 import type { AudioDevice, AudioErrorCode, AudioLevel, AudioState } from './audio';
 import type { Theme, UiLanguage, WizardStatus } from './appearance';
 import type { HotkeyId, HotkeysChange, HotkeysResult } from './hotkeys';
-import type { AppMode, CandidateProfile, InterviewSettings } from './interview';
-import type { AnswerFormat, AnswerLength, SubjectProfile } from './llm';
+import type { AnswerSource, AnswerSourceView, ChatgptAuthView } from './answer-source';
+import type { InterviewSettings } from './interview';
+import type { AnswerLength } from './llm';
 import type { CostState, SessionState } from './session';
 import type { SttEvent, SttKeyProvider, SttLanguage, SttProviderName, SttState } from './stt';
 import type { GigaamInstallRequest, GigaamInstallResult, GigaamPlan, GigaamProgress } from './gigaam';
@@ -40,73 +41,25 @@ export type HintErrorCode =
   | 'interrupted'
   | 'refused'
   | 'empty-response'
-  | 'context-failed';
+  | 'context-failed'
+  /** Исчерпан лимит подписки ChatGPT. */
+  | 'usage-limit'
+  /** Нужен вход через ChatGPT или он истёк. */
+  | 'signed-out'
+  /** OpenAI не пускает эту программу или эту подписку к ответам через ChatGPT (R12.10). */
+  | 'not-eligible';
 
 export interface HintError {
   code: HintErrorCode;
   retryAfterSec?: number;
 }
 
-export type HintStatus = 'pending' | 'streaming' | 'done' | 'cancelled' | 'error';
-
-/** Снимок к ручному запросу решает main, а не окно: так его нельзя обойти или запросить лишний. */
-export interface HintRequest {
-  question?: string;
-}
-
-/** Почему ход ушёл без снимка. Ответ это не отменяет, под ним видна пометка. */
-export type ScreenSkipReason = 'no-screen-permission' | 'screen-failed';
-
-/** Итог снимка, приходит до ответа. */
-export type HintScreen = { hintId: string; withScreen: true } | { hintId: string; withScreen: false; screenSkipped: ScreenSkipReason };
-
-/** Что вошло в запрос. Интерфейс показывает это как есть: ответ без контекста не должен выглядеть ответом по контексту. */
-export interface HintContext {
-  notesChars: number;
-  replicas: number;
-  earlierAnswers: number;
-}
-
-/** Откуда вопрос: нет поля — написан преподавателем; student — последний вопрос ученика по нажатию; auto — автоподсказка. */
-export type HintOrigin = 'student' | 'auto';
-
-export interface HintRecord {
-  hintId: string;
-  question: string;
-  /** Истина только после удачного снимка: контекст и экспорт верят этому полю. */
-  withScreen: boolean;
-  screenSkipped?: ScreenSkipReason;
-  text: string;
-  status: HintStatus;
-  truncated: boolean;
-  error?: HintError;
-  context?: HintContext;
-  origin?: HintOrigin;
-  /** Когда задан вопрос, в мс: для времени в экспорте урока. */
-  startedAt: number;
-}
-
-export interface HintChunk {
-  hintId: string;
-  text: string;
-}
-
-export interface HintDone {
-  hintId: string;
-  cancelled: boolean;
-  truncated: boolean;
-}
-
-export interface HintFailure {
-  hintId: string;
-  error: HintError;
-}
+/** Почему ответ ушёл без снимка. Ответ это не отменяет. image-rejected — модель не принимает картинку, ответ повторён без неё. */
+export type ScreenSkipReason = 'no-screen-permission' | 'screen-failed' | 'image-rejected';
 
 export type HotkeyAction =
   | 'focus-input'
   | 'ask-text'
-  | 'previous'
-  | 'next'
   | 'scroll-up'
   | 'scroll-down'
   | 'tab-notes'
@@ -118,9 +71,9 @@ export type HotkeyAction =
 
 export type AppTab = 'notes' | 'hints';
 
-/** Режим собеседования. Фаза считается в main: generating, пока идёт запрос; listening, пока интервьюер говорит; дальше по последнему ответу. */
+/** Сеанс. Фаза считается в main: generating, пока идёт запрос; listening, пока собеседник говорит; дальше по последнему ответу. */
 export type InterviewPhase = 'waiting' | 'listening' | 'generating' | 'ready' | 'error' | 'insufficient';
-/** Говорящий определяется по источнику звука; у законченной реплики его можно поменять руками. */
+/** Говорящий по источнику звука: interviewer — системный звук («Собеседник»), candidate — микрофон («Я»). Имена ролей прежние (ADR 0011). */
 export type InterviewRole = 'interviewer' | 'candidate';
 
 export interface InterviewUtterance {
@@ -131,7 +84,7 @@ export interface InterviewUtterance {
   /** null — реплика ещё открыта. */
   endedAt: number | null;
   complete: boolean;
-  /** Законченный вопрос интервьюера: на него можно отвечать. */
+  /** Законченный вопрос собеседника: на него можно отвечать. */
   question: boolean;
 }
 
@@ -144,7 +97,8 @@ export interface InterviewTimings {
   totalMs: number | null;
 }
 
-export type InterviewOrigin = 'manual' | 'auto' | 'retry' | 'shorter' | 'longer';
+/** Ответ всегда по нажатию: сама программа не отвечает (R04). */
+export type InterviewOrigin = 'manual' | 'retry' | 'shorter' | 'longer';
 
 export interface InterviewAnswer {
   answerId: string;
@@ -152,41 +106,45 @@ export interface InterviewAnswer {
   question: string;
   length: AnswerLength;
   origin: InterviewOrigin;
+  /** Фраза и опоры одним текстом, как прислала модель; делит их parseAnswer. */
   text: string;
   status: 'streaming' | 'done' | 'error' | 'cancelled';
   insufficient: boolean;
-  /** Ответ начался с комментария, а не с реплики: интерфейс просит повторить. */
+  /** Ответ начался с комментария, а не с фразы: интерфейс просит повторить. */
   meta: boolean;
-  missingCompany: string | null;
-  /** Числа из ответа, которых нет ни в профиле, ни в других источниках: интерфейс просит их проверить. */
+  /** Числа из ответа, которых нет ни в конспекте, ни в разговоре: интерфейс просит их проверить. */
   unsupportedNumbers: string[];
   truncated: boolean;
   /** Истина только после удачного снимка. */
   withScreen: boolean;
+  /** Снимок был включён, но к ответу не попал: почему. */
+  screenSkipped?: ScreenSkipReason;
   error?: HintErrorCode;
   timings: InterviewTimings;
+  /** Когда нажали, мс эпохи: для времени в экспорте. */
+  startedAt: number;
 }
 
 /** В событии во время потока текст ответа не растёт: куски идут interviewChunk, итог — следующим состоянием. */
 export interface InterviewState {
   phase: InterviewPhase;
-  /** Последний законченный вопрос интервьюера. */
+  /** Последний законченный вопрос собеседника. */
   question: InterviewUtterance | null;
-  /** Открытая реплика интервьюера: идёт речь или ждём конца. */
+  /** Открытая реплика собеседника: идёт речь или ждём конца. */
   pending: InterviewUtterance | null;
   answer: InterviewAnswer | null;
-  autoLimitReached: boolean;
   /** Последние 50 законченных реплик. */
   history: InterviewUtterance[];
 }
 
-/** question — «Ответить на эту» или свой текст; variant — перегенерация последнего ответа. */
+/** question — «Ответить на это» или свой текст; variant — перегенерация последнего ответа. */
 export interface InterviewGenerateRequest {
   question?: string;
   variant?: 'retry' | 'shorter' | 'longer';
 }
 
-export type InterviewGenerateResult = { answerId: string } | { refused: 'no-question' | 'no-key' | 'welcome' | 'edge' | 'mode' };
+/** no-key — у выбранного источника нет ключа; signed-out — для подписки ChatGPT нужен вход. Запрос в обоих случаях не уходит. */
+export type InterviewGenerateResult = { answerId: string } | { refused: 'no-question' | 'no-key' | 'signed-out' | 'welcome' | 'edge' };
 
 export interface InterviewChunk {
   answerId: string;
@@ -235,9 +193,22 @@ export interface RecentNote {
 
 /** Настройки для интерфейса. Ключа здесь нет и быть не должно: только факт, что он сохранён. */
 export interface PublicSettings {
+  /** Модель Claude для ключа Anthropic. */
   model: string;
-  systemPrompt: string;
-  defaultSystemPrompt: string;
+  /** Источник ответов, его готовность и модель. */
+  answer: AnswerSourceView;
+  /** Вход через подписку ChatGPT: только состояние и почта. */
+  chatgpt: ChatgptAuthView;
+  /** Ключ OpenAI сохранён (тот же файл, что для распознавания речи OpenAI). */
+  hasOpenAiKey: boolean;
+  /** Выбранная модель OpenAI; нет — по умолчанию из списка аккаунта. */
+  openaiModel?: string;
+  /** Выбранная модель подписки ChatGPT (slug); нет — первая из списка аккаунта. */
+  chatgptModel?: string;
+  /** Предупреждение о лимите подписки уже показано (R12.1). */
+  chatgptNoticeShown: boolean;
+  /** «Как отвечать»: пожелания к ответам поверх встроенного промпта. */
+  answerInstructions: string;
   hasApiKey: boolean;
   encryptionAvailable: boolean;
   hintBarDismissed: boolean;
@@ -253,13 +224,10 @@ export interface PublicSettings {
   hasSttKeys: Record<SttKeyProvider, boolean>;
   sttProvider: SttProviderName;
   whisperModel: string;
-  /** Термины активного профиля, по одному в строке. */
+  /** Словарь терминов, по одному в строке. */
   vocabulary: string;
-  profiles: SubjectProfile[];
-  activeProfileId: string;
-  /** Каждое срабатывание стоит денег: по умолчанию выключено. */
-  autoHint: boolean;
-  replicaCount: number;
+  /** Снимок экрана к ответу по нажатию. */
+  withScreen: boolean;
   /** Действующие комбинации; '' — действие отключено. */
   hotkeys: Record<HotkeyId, string>;
   /** Только то, что пользователь изменил: '' — отключено. Отличается от hotkeys, где стрелки выключены переключателем. */
@@ -274,18 +242,22 @@ export interface PublicSettings {
   wizardStep: number;
   /** Ключ есть в файле, но не читается: его нужно вписать заново. */
   damagedKeys: { anthropic: boolean } & Record<SttKeyProvider, boolean>;
-  mode: AppMode;
   interview: InterviewSettings;
-  /** Встроенный промпт суфлёра: для «Как было». */
-  defaultInterviewPrompt: string;
 }
 
-/** candidate заменяется целиком; systemPrompt пустой или равный встроенному — сброс к встроенному. */
-export type InterviewSettingsPatch = Partial<Omit<InterviewSettings, 'candidate'>> & { candidate?: CandidateProfile };
+export type InterviewSettingsPatch = Partial<InterviewSettings>;
 
 export interface SettingsPatch {
   model?: string;
-  systemPrompt?: string;
+  answerSource?: AnswerSource;
+  /** Идентификатор модели OpenAI; null — снова по умолчанию. */
+  openaiModel?: string | null;
+  chatgptModel?: string | null;
+  /** Предупреждение о лимите подписки закрыто: больше не показывать. */
+  chatgptNoticeShown?: true;
+  /** До 4000 знаков; перенесённый из предметов текст длиннее можно только сокращать. Пусто — только встроенный промпт. */
+  answerInstructions?: string;
+  withScreen?: boolean;
   hintBarDismissed?: boolean;
   welcomeShown?: boolean;
   activeTab?: AppTab;
@@ -299,14 +271,8 @@ export interface SettingsPatch {
   sttLanguage?: SttLanguage;
   sttProvider?: SttProviderName;
   whisperModel?: string;
-  /** Термины активного профиля: строки, запятые и точки с запятой делят их. */
+  /** Словарь терминов: строки, запятые и точки с запятой делят их. */
   vocabulary?: string;
-  activeProfileId?: string;
-  profile?: { id: string; name?: string; length?: AnswerLength; format?: AnswerFormat };
-  addProfile?: string;
-  deleteProfile?: string;
-  autoHint?: boolean;
-  replicaCount?: number;
   theme?: Theme;
   language?: UiLanguage;
   /** null — папка по умолчанию. */
@@ -314,7 +280,6 @@ export interface SettingsPatch {
   /** null — мастер снова ждёт своей очереди. */
   wizardStatus?: WizardStatus | null;
   wizardStep?: number;
-  mode?: AppMode;
   interview?: InterviewSettingsPatch;
 }
 
@@ -344,17 +309,20 @@ export interface AudioTestResult {
   wasRunning: boolean;
 }
 
-export type ExportOutcome = { ok: true; name: string; path: string; replicas: number; hints: number } | { ok: false; error: 'empty' | 'write-failed' };
+export type ExportOutcome = { ok: true; name: string; path: string; replicas: number; answers: number } | { ok: false; error: 'empty' | 'write-failed' };
 
 /** refused — main не начал сеанс: урок стал несохранённым после проверки окна. Окно снова спрашивает. */
 export type SessionStartResult = SessionState & { refused?: 'unsaved' };
 
-/** Сообщение после запуска, один раз: файл настроек был повреждён. */
-export type StartupNotice = 'settings-restored' | 'settings-reset';
+/** Сообщение после запуска, один раз: файл настроек был повреждён; профиль кандидата перенесён в конспект «Обо мне», но не открыт. */
+export type StartupNotice = 'settings-restored' | 'settings-reset' | 'profile-note';
 
 export type ErrorReportResult = { ok: true; name: string } | { ok: false; error: 'cancelled' | 'write-failed' };
 
 export type SaveKeyError = 'encryption-unavailable' | 'invalid-key' | 'write-failed';
+
+/** Модели OpenAI для ответов, по ключу. Ошибка — только код. */
+export type OpenAiModelsResult = { ok: true; models: { id: string; label: string }[]; defaultModel: string } | { ok: false; error: HintErrorCode };
 
 export interface SaveKeyResult {
   ok: boolean;
@@ -370,16 +338,6 @@ export interface Api {
   onWindowState(cb: (s: WindowState) => void): () => void;
   onCheckResult(cb: (r: CheckResult) => void): () => void;
 
-  /** null — предупреждение о снимке не закрыто: ни снимка, ни запроса нет, окно показано. */
-  hintRequest(request: HintRequest): Promise<string | null>;
-  hintCancel(hintId: string): Promise<void>;
-  hintEndSession(): Promise<void>;
-  hintHistory(): Promise<HintRecord[]>;
-  onHintStarted(cb: (hint: HintRecord) => void): () => void;
-  onHintScreen(cb: (screen: HintScreen) => void): () => void;
-  onHintChunk(cb: (chunk: HintChunk) => void): () => void;
-  onHintDone(cb: (done: HintDone) => void): () => void;
-  onHintError(cb: (failure: HintFailure) => void): () => void;
   onHotkey(cb: (action: HotkeyAction) => void): () => void;
 
   focusInput(): Promise<void>;
@@ -392,11 +350,28 @@ export interface Api {
   onSettings(cb: (settings: PublicSettings) => void): () => void;
   saveApiKey(key: string): Promise<SaveKeyResult>;
   deleteApiKey(): Promise<void>;
+  /** Ключ OpenAI для ответов — тот же файл, что ключ распознавания OpenAI. */
+  saveOpenAiKey(key: string): Promise<SaveKeyResult>;
+  deleteOpenAiKey(): Promise<void>;
+  /** Список с GET /v1/models по ключу, кэш на сеанс программы. */
+  openaiModels(): Promise<OpenAiModelsResult>;
+  /** Вход через ChatGPT в системном браузере. Повторный вызов во время входа ждёт тот же вход. Наружу — только состояние. */
+  chatgptSignIn(): Promise<ChatgptAuthView>;
+  chatgptCancelSignIn(): Promise<void>;
+  /** Отзыв доступа у OpenAI и удаление сохранённого входа; без сети вход всё равно стирается. */
+  chatgptSignOut(): Promise<void>;
+  /** Модели подписки: GET /v1/models, visibility == "list"; кэш на сеанс программы. */
+  chatgptModels(): Promise<OpenAiModelsResult>;
+  /** Открыть chatgpt.com/settings/usage в браузере: адрес зашит в main, из окна его не подменить. */
+  chatgptOpenUsage(): Promise<void>;
+  onChatgptAuth(cb: (view: ChatgptAuthView) => void): () => void;
 
   notesState(): Promise<NotesState>;
   /** Системный диалог выбора файла. Путь выбирает main: из интерфейса открыть произвольный файл нельзя. */
   notesPickFile(): Promise<NotesOpenResult>;
   notesOpenRecent(path: string): Promise<NotesOpenResult>;
+  /** «Вставить текст»: новый пустой конспект в папке данных программы, сразу в режиме правки. */
+  notesNewText(): Promise<NotesOpenResult>;
   notesRecent(): Promise<RecentNote[]>;
   notesEdit(text: string): Promise<void>;
   notesSetEditing(editing: boolean): Promise<void>;
@@ -466,7 +441,7 @@ export interface Api {
   exportLesson(): Promise<ExportOutcome>;
   /** Системный диалог выбора папки; выбранная запоминается. null — отмена. */
   exportPickDir(): Promise<string | null>;
-  /** Расшифровка, подсказки, счётчик расходов и накопленное для экспорта. Конспекты и файлы не трогает. */
+  /** Расшифровка, ответы, счётчик расходов и накопленное для экспорта. Конспекты и файлы не трогает. */
   clearHistory(): Promise<void>;
   openWizard(): Promise<void>;
   onWizardOpen(cb: () => void): () => void;
@@ -474,13 +449,11 @@ export interface Api {
   onHistoryCleared(cb: () => void): () => void;
 
   interviewGetState(): Promise<InterviewState>;
-  /** Новая генерация отменяет идущую. С question — ответ на этот текст («Ответить на эту»). */
+  /** Новая генерация отменяет идущую. С question — ответ на этот текст («Ответить на это»). */
   interviewGenerate(request: InterviewGenerateRequest): Promise<InterviewGenerateResult>;
   interviewCancel(): Promise<void>;
   /** Буфер обмена — через main. false — копировать нечего. */
   interviewCopy(): Promise<boolean>;
-  /** Ручной выбор говорящего у законченной реплики; пересчитывает последний вопрос. */
-  interviewSetRole(id: string, role: InterviewRole): Promise<boolean>;
   onInterviewState(cb: (state: InterviewState) => void): () => void;
   onInterviewChunk(cb: (chunk: InterviewChunk) => void): () => void;
 }
@@ -493,15 +466,6 @@ export const IpcChannel = {
   getLastCheck: 'check:last',
   windowState: 'window:state',
   checkResult: 'check:result',
-  hintRequest: 'hint:request',
-  hintCancel: 'hint:cancel',
-  hintEndSession: 'hint:end-session',
-  hintHistory: 'hint:history',
-  hintStarted: 'hint:started',
-  hintScreen: 'hint:screen',
-  hintChunk: 'hint:chunk',
-  hintDone: 'hint:done',
-  hintError: 'hint:error',
   hotkey: 'hotkey:action',
   focusInput: 'window:focus-input',
   releaseFocus: 'window:release-focus',
@@ -512,9 +476,19 @@ export const IpcChannel = {
   settingsChanged: 'settings:changed',
   saveApiKey: 'secrets:save-key',
   deleteApiKey: 'secrets:delete-key',
+  saveOpenAiKey: 'secrets:save-openai-key',
+  deleteOpenAiKey: 'secrets:delete-openai-key',
+  openaiModels: 'answer:openai-models',
+  chatgptSignIn: 'chatgpt:sign-in',
+  chatgptCancelSignIn: 'chatgpt:cancel-sign-in',
+  chatgptSignOut: 'chatgpt:sign-out',
+  chatgptModels: 'chatgpt:models',
+  chatgptOpenUsage: 'chatgpt:open-usage',
+  chatgptAuth: 'chatgpt:auth',
   notesState: 'notes:get-state',
   notesPickFile: 'notes:pick-file',
   notesOpenRecent: 'notes:open-recent',
+  notesNewText: 'notes:new-text',
   notesRecent: 'notes:recent',
   notesEdit: 'notes:edit',
   notesSetEditing: 'notes:set-editing',
@@ -568,7 +542,6 @@ export const IpcChannel = {
   interviewGenerate: 'interview:generate',
   interviewCancel: 'interview:cancel',
   interviewCopy: 'interview:copy',
-  interviewSetRole: 'interview:set-role',
   interviewState: 'interview:state',
   interviewChunk: 'interview:chunk',
 } as const;

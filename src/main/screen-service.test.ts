@@ -1,7 +1,6 @@
 import type { NativeImage } from 'electron';
 import { describe, expect, it } from 'vitest';
-import { ScreenError } from './hints/hint-service';
-import { createScreenService, scaledSize, SCREEN_CAPTURE_TIMEOUT_MS, type ScreenDeps } from './screen-service';
+import { createScreenService, scaledSize, SCREEN_CAPTURE_TIMEOUT_MS, ScreenError, type ScreenDeps } from './screen-service';
 
 function fakeImage(width: number, height: number, resized: { to?: unknown; quality?: number }): NativeImage {
   return {

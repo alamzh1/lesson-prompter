@@ -1,4 +1,4 @@
-import { MODELS } from '../../shared/llm';
+import { modelPrice } from '../../shared/llm';
 import type { CostState } from '../../shared/session';
 import { STT_PRICE_BY_PROVIDER, type SttLanguage, type SttProviderName } from '../../shared/stt';
 import type { LlmUsage } from '../hints/llm-provider';
@@ -22,7 +22,7 @@ export function createCostMeter(): CostMeter {
       cost.cacheWriteTokens += usage.cacheWriteTokens;
       cost.cacheReadTokens += usage.cacheReadTokens;
       cost.outputTokens += usage.outputTokens;
-      const price = MODELS.find((m) => m.id === model)?.price;
+      const price = modelPrice(model);
       if (!price) {
         cost.unpriced = true;
         return;

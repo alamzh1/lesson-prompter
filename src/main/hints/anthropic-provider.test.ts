@@ -2,10 +2,11 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { startFakeAnthropic, textDelta, type FakeAnthropic, type Script } from '../../../e2e/fake-anthropic';
 import { MODELS } from '../../shared/llm';
 import { createAnthropicProvider, resolveApiBase, toAnthropicBody } from './anthropic-provider';
-import { LlmError, type LlmRequest } from './llm-provider';
+import { LlmError, type LlmCredential, type LlmRequest } from './llm-provider';
 
 const API_KEY = 'sk-fake-provider-test-0123456789';
-const request: LlmRequest = { apiKey: API_KEY, model: 'm', maxTokens: 800, system: 's', cacheSystem: true, messages: [{ role: 'user', text: 'q' }] };
+const cred: LlmCredential = { kind: 'api-key', value: API_KEY };
+const request: LlmRequest = { model: 'm', maxTokens: 800, system: 's', cacheSystem: true, messages: [{ role: 'user', text: 'q' }] };
 
 let server: FakeAnthropic;
 beforeEach(async () => {
@@ -13,13 +14,13 @@ beforeEach(async () => {
 });
 afterEach(() => server.close());
 
-async function run(script: Script[], options: { idleTimeoutMs?: number; signal?: AbortSignal; req?: LlmRequest } = {}) {
+async function run(script: Script[], options: { idleTimeoutMs?: number; signal?: AbortSignal; req?: LlmRequest; cred?: LlmCredential } = {}) {
   server.queue(...script);
   const provider = createAnthropicProvider({ baseUrl: server.url, ...(options.idleTimeoutMs ? { idleTimeoutMs: options.idleTimeoutMs } : {}) });
   let text = '';
   const signal = options.signal ?? new AbortController().signal;
   try {
-    const result = await provider.stream(options.req ?? request, signal, (t) => (text += t));
+    const result = await provider.stream(options.req ?? request, options.cred ?? cred, signal, (t) => (text += t));
     return { text, result, error: null as unknown };
   } catch (error) {
     return { text, result: null, error };
@@ -52,7 +53,7 @@ describe('успешный поток', () => {
     const seen: string[] = [];
     server.queue({ thinking: true, chunks: ['Отв', 'ет'] });
     const provider = createAnthropicProvider({ baseUrl: server.url });
-    const result = await provider.stream(request, new AbortController().signal, (t) => seen.push(t));
+    const result = await provider.stream(request, cred, new AbortController().signal, (t) => seen.push(t));
     expect(seen).toEqual(['Отв', 'ет']);
     expect(result).toEqual({ truncated: false });
   });
@@ -199,7 +200,7 @@ describe('сбои потока и сети', () => {
     const url = server.url;
     await server.close();
     const provider = createAnthropicProvider({ baseUrl: url });
-    const error = await provider.stream(request, new AbortController().signal, () => undefined).catch((e: unknown) => e);
+    const error = await provider.stream(request, cred, new AbortController().signal, () => undefined).catch((e: unknown) => e);
     expect(codeOf(error)).toBe('network');
     expect((error as Error).message).toBe('network');
     server = await startFakeAnthropic();
@@ -207,7 +208,7 @@ describe('сбои потока и сети', () => {
 
   it('ключ с недопустимым символом: ошибка fetch со значением заголовка наружу не выходит', async () => {
     const badKey = 'sk-bad\nkey-value';
-    const { error } = await run([], { req: { ...request, apiKey: badKey } });
+    const { error } = await run([], { cred: { kind: 'api-key', value: badKey } });
     expect(codeOf(error)).toBe('network');
     expect(`${String(error)} ${(error as Error).stack}`).not.toContain('key-value');
   });
@@ -226,7 +227,7 @@ describe('сбои потока и сети', () => {
     const provider = createAnthropicProvider({ baseUrl: server.url });
     let text = '';
     const error = await provider
-      .stream(request, controller.signal, (t) => {
+      .stream(request, cred, controller.signal, (t) => {
         text += t;
         controller.abort();
       })
@@ -271,7 +272,7 @@ describe('usage и кэш', () => {
     const provider = createAnthropicProvider({ baseUrl: server.url });
     server.queue({ chunks: ['ответ'], usage: USAGE, outputTokens: 321 });
     const seen: unknown[] = [];
-    await provider.stream(request, new AbortController().signal, () => undefined, (u) => seen.push({ ...u }));
+    await provider.stream(request, cred, new AbortController().signal, () => undefined, (u) => seen.push({ ...u }));
     expect(seen).toEqual([{ inputTokens: 40, cacheWriteTokens: 3000, cacheReadTokens: 7, outputTokens: 321 }]);
   });
 
@@ -279,7 +280,7 @@ describe('usage и кэш', () => {
     const provider = createAnthropicProvider({ baseUrl: server.url });
     server.queue({ chunks: ['123456789'], usage: USAGE, chunkDelayMs: 40, abort: true });
     const seen: { outputTokens: number; inputTokens: number }[] = [];
-    await provider.stream(request, new AbortController().signal, () => undefined, (u) => seen.push({ ...u })).catch(() => undefined);
+    await provider.stream(request, cred, new AbortController().signal, () => undefined, (u) => seen.push({ ...u })).catch(() => undefined);
     expect(seen[0]?.inputTokens).toBe(40);
     expect(seen[0]?.outputTokens).toBe(3);
   });

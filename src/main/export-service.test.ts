@@ -2,16 +2,19 @@ import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { HintRecord } from '../shared/ipc';
+import type { InterviewAnswer } from '../shared/ipc';
 import type { ExportLabels } from './export-format';
 import { createExportService, createLessonLog } from './export-service';
 
 const labels: ExportLabels = {
-  title: 'Урок', exportedAt: 'Экспорт', notes: 'Конспект', counts: (r, h) => `${r}/${h}`, timeline: 'Ход', teacher: 'Преподаватель', student: 'Ученик',
-  hint: 'Подсказка', fromStudent: 'ученик', auto: 'авто', withScreen: 'экран', cancelled: 'отменён', truncated: 'оборван', failed: 'нет ответа', empty: 'пусто',
+  title: 'Урок', exportedAt: 'Экспорт', notes: 'Конспект', counts: (r, a) => `${r}/${a}`, timeline: 'Ход', teacher: 'Я', student: 'Собеседник',
+  answer: 'Ответ', supports: 'Опоры', withScreen: 'экран', insufficient: 'мало данных', truncated: 'оборван', empty: 'пусто',
 };
 const NOW = new Date(2026, 10, 3, 15, 42, 0).getTime();
-const hint = (hintId: string, text: string, startedAt = NOW): HintRecord => ({ hintId, question: 'q', withScreen: false, text, status: 'done', truncated: false, startedAt });
+const answer = (answerId: string, text: string, over: Partial<InterviewAnswer> = {}): InterviewAnswer => ({
+  answerId, questionId: null, question: 'q', length: 'normal', origin: 'manual', text, status: 'done', insufficient: false, meta: false, unsupportedNumbers: [], truncated: false, withScreen: false,
+  timings: { endDetectMs: null, sttMs: null, classifyMs: null, firstTokenMs: null, totalMs: null }, startedAt: NOW, ...over,
+});
 
 let dir: string;
 beforeEach(() => {
@@ -33,13 +36,16 @@ describe('журнал урока', () => {
     expect(log.transcript()).toEqual([]);
   });
 
-  it('подсказки обновляются по hintId и переживают очистку чата в интерфейсе', () => {
+  it('ответы копятся по answerId: только законченные, комментарий модели и недописанный — нет; очистка сервиса ответов урок не трогает', () => {
     const log = createLessonLog();
-    log.syncHints([hint('h1', 'нач')]);
-    log.syncHints([hint('h1', 'начало и конец'), hint('h2', 'вторая')]);
-    // Чат очищен кнопкой: в сервисе подсказок пусто, но урок помнит всё.
-    log.syncHints([]);
-    expect(log.hints().map((h) => [h.hintId, h.text])).toEqual([['h1', 'начало и конец'], ['h2', 'вторая']]);
+    log.syncAnswer(answer('a1', 'нач', { status: 'streaming' }));
+    log.syncAnswer(answer('a1', 'начало и конец'));
+    log.syncAnswer(answer('a2', 'На экране открыт ChatGPT.', { meta: true }));
+    log.syncAnswer(answer('a3', '', { status: 'error', error: 'network' }));
+    log.syncAnswer(answer('a4', 'вторая'));
+    // Сервис ответов сброшен: состояние без ответа, урок помнит всё.
+    log.syncAnswer(null);
+    expect(log.answers().map((a) => [a.answerId, a.text])).toEqual([['a1', 'начало и конец'], ['a4', 'вторая']]);
   });
 
   it('не растёт без предела', () => {
@@ -54,17 +60,17 @@ describe('экспорт урока в файл', () => {
   const make = () => {
     const log = createLessonLog();
     log.addFinal({ id: '1', speaker: 'teacher', text: 'Здравствуйте', ts: NOW - 60_000 });
-    log.syncHints([hint('h1', 'ответ')]);
+    log.syncAnswer(answer('a1', 'ответ'));
     return { log, service: createExportService({ log, notesName: () => 'plan.md', labels: () => labels, now: () => NOW }) };
   };
 
-  it('пишет .md с расшифровкой и подсказками', () => {
+  it('пишет .md с расшифровкой и ответами', () => {
     const { service } = make();
     const result = service.exportLesson(dir);
-    expect(result).toMatchObject({ ok: true, name: 'lesson-2026-11-03-1542.md', replicas: 1, hints: 1 });
+    expect(result).toMatchObject({ ok: true, name: 'lesson-2026-11-03-1542.md', replicas: 1, answers: 1 });
     const text = readFileSync(join(dir, 'lesson-2026-11-03-1542.md'), 'utf8');
-    expect(text).toContain('**[15:41:00] Преподаватель:** Здравствуйте');
-    expect(text).toContain('### [15:42:00] Подсказка');
+    expect(text).toContain('**[15:41:00] Я:** Здравствуйте');
+    expect(text).toContain('### [15:42:00] Ответ');
     expect(text).toContain('Конспект: plan.md');
   });
 
@@ -90,7 +96,7 @@ describe('экспорт урока в файл', () => {
     expect(service.exportLesson(join(blocker, 'sub'))).toEqual({ ok: false, error: 'write-failed' });
     expect(readdirSync(dir)).toEqual(['file-not-folder']);
     expect(log.transcript()).toHaveLength(1);
-    expect(log.hints()).toHaveLength(1);
+    expect(log.answers()).toHaveLength(1);
     const again = service.exportLesson(dir);
     expect(again.ok).toBe(true);
     expect(readFileSync(join(dir, 'lesson-2026-11-03-1542.md'), 'utf8')).toContain('Здравствуйте');
@@ -112,17 +118,18 @@ describe('неэкспортированный урок', () => {
     expect(service.unsaved()).toBe(true);
   });
 
-  it('после успешного экспорта сохранён; новая реплика или изменённая подсказка — снова нет', () => {
+  it('после успешного экспорта сохранён; новая реплика или новый ответ — снова нет', () => {
     const log = createLessonLog();
     const service = createExportService({ log, notesName: () => null, labels: () => labels, now: () => NOW });
-    log.syncHints([{ ...hint('h1', 'нач'), status: 'streaming' }]);
+    log.syncAnswer(answer('a1', 'первый'));
     expect(service.exportLesson(dir).ok).toBe(true);
     expect(service.unsaved()).toBe(false);
-    // Те же записи ещё раз (событие started/screen) — урок не изменился.
-    log.syncHints([{ ...hint('h1', 'нач'), status: 'streaming' }]);
+    // То же состояние ещё раз (каждое событие сервиса ответов) — урок не изменился.
+    log.syncAnswer(answer('a1', 'первый'));
+    log.syncAnswer(answer('a2', 'нач', { status: 'streaming' }));
     expect(service.unsaved()).toBe(false);
     // Ответ дописался после экспорта: в файле его нет.
-    log.syncHints([hint('h1', 'начало и конец')]);
+    log.syncAnswer(answer('a2', 'начало и конец'));
     expect(service.unsaved()).toBe(true);
     expect(service.exportLesson(dir).ok).toBe(true);
     log.addFinal({ id: 'x', speaker: 'student', text: 'вопрос', ts: 5 });

@@ -1,5 +1,5 @@
 import { MODELS } from '../../shared/llm';
-import { LlmError, type LlmProvider, type LlmRequest, type LlmResult, type LlmUsage } from './llm-provider';
+import { LlmError, type LlmCredential, type LlmProvider, type LlmRequest, type LlmResult, type LlmUsage } from './llm-provider';
 import { SseParser } from './sse';
 import { journal } from '../journal';
 
@@ -68,7 +68,7 @@ export function toAnthropicBody(req: LlmRequest): Record<string, unknown> {
   };
 }
 
-function retryWaitMs(header: string | null): number {
+export function retryWaitMs(header: string | null): number {
   if (header === null) return DEFAULT_RETRY_WAIT_MS;
   const seconds = Number(header);
   if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1000;
@@ -95,7 +95,7 @@ function streamErrorCode(type: unknown): 'rate-limited' | 'overloaded' | 'bad-ke
   return 'server';
 }
 
-function sleep(ms: number, signal: AbortSignal): Promise<void> {
+export function sleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) {
       reject(new DOMException('Aborted', 'AbortError'));
@@ -120,7 +120,7 @@ interface Options {
 
 /** Прямой POST на /v1/messages. Запрос живёт только в main: сессия renderer закрыта для сети. */
 export function createAnthropicProvider({ baseUrl, idleTimeoutMs = IDLE_TIMEOUT_MS }: Options): LlmProvider {
-  async function attempt(req: LlmRequest, signal: AbortSignal, onText: (t: string) => void, emitted: { any: boolean }, onUsage?: (usage: LlmUsage) => void): Promise<LlmResult> {
+  async function attempt(req: LlmRequest, cred: LlmCredential, signal: AbortSignal, onText: (t: string) => void, emitted: { any: boolean }, onUsage?: (usage: LlmUsage) => void): Promise<LlmResult> {
     const usage: LlmUsage = { inputTokens: 0, cacheWriteTokens: 0, cacheReadTokens: 0, outputTokens: 0 };
     let usageSeen = false;
     let outputReported = false;
@@ -139,7 +139,7 @@ export function createAnthropicProvider({ baseUrl, idleTimeoutMs = IDLE_TIMEOUT_
         headers: {
           'content-type': 'application/json',
           accept: 'text/event-stream',
-          'x-api-key': req.apiKey,
+          'x-api-key': cred.value,
           'anthropic-version': API_VERSION,
         },
         body: JSON.stringify(toAnthropicBody(req)),
@@ -213,10 +213,10 @@ export function createAnthropicProvider({ baseUrl, idleTimeoutMs = IDLE_TIMEOUT_
   }
 
   return {
-    async stream(req, signal, onText, onUsage) {
+    async stream(req, cred, signal, onText, onUsage) {
       const emitted = { any: false };
       try {
-        return await attempt(req, signal, onText, emitted, onUsage);
+        return await attempt(req, cred, signal, onText, emitted, onUsage);
       } catch (error) {
         const retryable = error instanceof LlmError && (error.code === 'rate-limited' || error.code === 'overloaded');
         if (retryable && emitted.any) throw new LlmError('interrupted');
@@ -224,7 +224,7 @@ export function createAnthropicProvider({ baseUrl, idleTimeoutMs = IDLE_TIMEOUT_
         const waitMs = error.waitMs ?? DEFAULT_RETRY_WAIT_MS;
         if (waitMs > MAX_RETRY_WAIT_MS) throw error;
         await sleep(waitMs, signal);
-        return attempt(req, signal, onText, emitted, onUsage);
+        return attempt(req, cred, signal, onText, emitted, onUsage);
       }
     },
   };

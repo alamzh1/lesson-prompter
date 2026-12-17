@@ -16,12 +16,12 @@ test('sandbox, изоляция, CSP и запрет сети работают �
       process: typeof (window as unknown as { process?: unknown }).process,
     }));
     expect(world.apiKeys).toEqual([
-      'audioDevices', 'audioState', 'audioTest', 'audioToggle', 'clearHistory', 'closeSettings', 'deleteApiKey', 'deleteSttKey', 'exportLesson', 'exportPickDir',
-      'focusInput', 'getLastCheck', 'getSettings', 'getWindowState', 'gigaamCancel', 'gigaamInstall', 'gigaamPlan', 'hideWindow', 'hintCancel', 'hintEndSession', 'hintHistory', 'hintRequest', 'interviewCancel', 'interviewCopy', 'interviewGenerate', 'interviewGetState', 'interviewSetRole', 'lessonUnsaved', 'notesEdit',
+      'audioDevices', 'audioState', 'audioTest', 'audioToggle', 'chatgptCancelSignIn', 'chatgptModels', 'chatgptOpenUsage', 'chatgptSignIn', 'chatgptSignOut', 'clearHistory', 'closeSettings', 'deleteApiKey', 'deleteOpenAiKey', 'deleteSttKey', 'exportLesson', 'exportPickDir',
+      'focusInput', 'getLastCheck', 'getSettings', 'getWindowState', 'gigaamCancel', 'gigaamInstall', 'gigaamPlan', 'hideWindow', 'interviewCancel', 'interviewCopy', 'interviewGenerate', 'interviewGetState', 'lessonUnsaved', 'notesEdit', 'notesNewText',
       'notesOpenRecent', 'notesPickFile', 'notesRecent', 'notesResolveConflict', 'notesSetEditing', 'notesSetPosition', 'notesState', 'notesToggleMark', 'onAudioLevel',
-      'onAudioState', 'onCheckResult', 'onGigaamProgress', 'onGigaamResult', 'onHintChunk', 'onHintDone', 'onHintError', 'onHintScreen', 'onHintStarted', 'onHistoryCleared', 'onHotkey', 'onInterviewChunk', 'onInterviewState', 'onNotesState', 'onSessionState', 'onSettings',
-      'onSttFinal', 'onSttPartial', 'onSttState', 'onWhisperProgress', 'onWindowState', 'onWizardOpen', 'openSettings', 'openWizard', 'permissions', 'releaseFocus',
-      'requestMicrophone', 'runCheck', 'saveApiKey', 'saveErrorReport', 'saveHotkeys', 'saveSttKey', 'sessionCollapse', 'sessionCost', 'sessionExpand', 'sessionSetAnswerOpen',
+      'onAudioState', 'onChatgptAuth', 'onCheckResult', 'onGigaamProgress', 'onGigaamResult', 'onHistoryCleared', 'onHotkey', 'onInterviewChunk', 'onInterviewState', 'onNotesState', 'onSessionState', 'onSettings',
+      'onSttFinal', 'onSttPartial', 'onSttState', 'onWhisperProgress', 'onWindowState', 'onWizardOpen', 'openSettings', 'openWizard', 'openaiModels', 'permissions', 'releaseFocus',
+      'requestMicrophone', 'runCheck', 'saveApiKey', 'saveErrorReport', 'saveHotkeys', 'saveOpenAiKey', 'saveSttKey', 'sessionCollapse', 'sessionCost', 'sessionExpand', 'sessionSetAnswerOpen',
       'sessionSetPreview', 'sessionStart', 'sessionState', 'sessionStop', 'setOpacity', 'setSettings', 'sttState', 'sttTranscript', 'takeStartupNotice', 'whisperInstall', 'whisperPlan',
     ]);
     expect(world.require).toBe('undefined');

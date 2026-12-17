@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { AUTO_ANSWER_SESSION_LIMIT, defaultInterviewSettings, INSUFFICIENT_MARKER, type AppMode, type InterviewSettings } from '../../shared/interview';
+import { defaultInterviewSettings, INSUFFICIENT_MARKER, SESSION_SYSTEM_PROMPT, type InterviewSettings } from '../../shared/interview';
 import type { InterviewChunk, InterviewRole, InterviewState, InterviewUtterance } from '../../shared/ipc';
-import { LlmError, type LlmProvider, type LlmRequest } from '../hints/llm-provider';
+import type { AnswerSource } from '../../shared/answer-source';
+import type { AnswerRouter } from '../answer-router';
+import { ScreenError } from '../screen-service';
+import { LlmError, type LlmCredential, type LlmProvider, type LlmRequest, type LlmResult } from '../hints/llm-provider';
 import { installJournal, type Journal } from '../journal';
 import type { CompletedUtterance, DialogueManager } from './dialogue-manager';
 import { META_RETRY_NOTE } from './interview-context';
@@ -9,9 +12,12 @@ import { createInterviewService, type InterviewDeps } from './interview-service'
 
 interface Call {
   req: LlmRequest;
+  cred: LlmCredential;
   signal: AbortSignal;
   emit(text: string): void;
   finish(truncated?: boolean): void;
+  /** Модель не приняла картинку. */
+  rejectImage(): void;
   fail(error: unknown): void;
 }
 
@@ -76,7 +82,10 @@ function fakeDialogue() {
 
 const clock = { now: 1_000_000 };
 
-function setup(opts: { mode?: AppMode; interview?: Partial<InterviewSettings>; key?: string | null; warningSeen?: boolean; listening?: boolean; model?: string; capture?: InterviewDeps['capture'] } = {}) {
+// Факты о человеке теперь в конспекте: зарплата, переезд, место работы.
+const NOTES = 'Анна, тимлид в DERUFA (2021–2024), вела команду из 6 человек. Зарплатные ожидания: от 250 000 рублей. Готова к релокации в Казань.';
+
+function setup(opts: { interview?: Partial<InterviewSettings>; withScreen?: boolean; key?: string | null; source?: AnswerSource; warningSeen?: boolean; model?: string; instructions?: string; notes?: () => string | null; capture?: InterviewDeps['capture'] } = {}) {
   clock.now = 1_000_000;
   const calls: Call[] = [];
   const states: InterviewState[] = [];
@@ -84,28 +93,35 @@ function setup(opts: { mode?: AppMode; interview?: Partial<InterviewSettings>; k
   const clipboard: string[] = [];
   const captures = { count: 0 };
   const interview: InterviewSettings = { ...defaultInterviewSettings(), ...opts.interview };
-  interview.candidate = {
-    ...interview.candidate,
-    name: 'Анна',
-    salary: 'от 250 000 рублей',
-    relocation: 'готова к релокации в Казань',
-    experience: [{ company: 'DERUFA', role: 'Тимлид', period: '2021–2024', duties: 'вела команду из 6 человек', results: 'сократила релизный цикл вдвое' }],
-  };
-  const live = { mode: opts.mode ?? 'interview', interview, model: opts.model ?? 'claude-haiku-5-5', listening: opts.listening ?? true, key: opts.key === undefined ? 'key' : opts.key };
+  const live = { interview, withScreen: opts.withScreen ?? false, model: opts.model ?? 'claude-haiku-5-5', instructions: opts.instructions ?? '', key: opts.key === undefined ? 'key' : opts.key, source: opts.source ?? ('anthropic' as AnswerSource) };
+  const usages: string[] = [];
+  const authFailures: AnswerSource[] = [];
   const provider: LlmProvider = {
-    stream: (req, signal, onText) =>
-      new Promise((resolve, reject) => {
+    stream: (req, cred, signal, onText, onUsage) =>
+      new Promise<LlmResult>((resolve, reject) => {
         signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
-        calls.push({ req, signal, emit: onText, finish: (truncated = false) => resolve({ truncated }), fail: reject });
+        onUsage?.({ inputTokens: 1, cacheWriteTokens: 0, cacheReadTokens: 0, outputTokens: 1 });
+        calls.push({ req, cred, signal, emit: onText, finish: (truncated = false) => resolve({ truncated }), rejectImage: () => resolve({ truncated: false, imageRejected: true }), fail: reject });
       }),
+  };
+  // Роутер под управлением теста: ключ есть — учётка api-key; нет — no-key (или signed-out у подписки).
+  const router: AnswerRouter = {
+    view: () => ({ source: live.source, ready: live.key !== null, model: live.model, modelLabel: live.model }),
+    resolve: async () => {
+      if (live.key === null) throw new LlmError(live.source === 'chatgpt' ? 'signed-out' : 'no-key');
+      return { provider, cred: { kind: live.source === 'chatgpt' ? 'bearer' : 'api-key', value: live.key }, model: live.model, maxTokensAllowed: live.source !== 'chatgpt', source: live.source };
+    },
+    chatgptView: () => ({ state: 'signed-out' }),
+    onAuthFailure: (source) => authFailures.push(source),
+    openaiModels: async () => ({ models: [], defaultModel: '' }),
   };
   const fake = fakeDialogue();
   const service = createInterviewService({
-    provider,
-    getApiKey: () => live.key,
+    router,
     now: () => clock.now,
-    settings: () => ({ mode: live.mode, interview: live.interview, model: live.model }),
-    notesExcerpt: () => 'Конспект: Анна руководила командой из 20 человек',
+    onUsage: (model) => usages.push(model),
+    settings: () => ({ interview: live.interview, withScreen: live.withScreen, instructions: live.instructions }),
+    notesExcerpt: opts.notes ?? (() => NOTES),
     warningSeen: () => opts.warningSeen ?? true,
     capture:
       opts.capture ??
@@ -113,24 +129,34 @@ function setup(opts: { mode?: AppMode; interview?: Partial<InterviewSettings>; k
         captures.count++;
         return { jpegBase64: 'IMG' };
       }),
-    listening: () => live.listening,
     dialogue: fake.dialogue,
     writeClipboard: (text) => clipboard.push(text),
     events: { state: (s) => states.push(s), chunk: (c) => chunks.push(c) },
   });
-  return { service, calls, states, chunks, clipboard, captures, live, ...fake };
+  return { service, calls, states, chunks, clipboard, captures, live, usages, authFailures, ...fake };
 }
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 const userText = (req: LlmRequest) => req.messages[0]!.text;
-const latest = (req: LlmRequest) => /<latest_question>\n([\s\S]*?)\n<\/latest_question>/.exec(userText(req))?.[1];
+const latest = (req: LlmRequest) => /<question>\n([\s\S]*?)\n<\/question>/.exec(userText(req))?.[1];
 const answerId = (r: ReturnType<ReturnType<typeof setup>['service']['generate']>) => ('answerId' in r ? r.answerId : `refused:${r.refused}`);
 
 afterEach(() => installJournal(null));
 
+describe('InterviewService: только по нажатию (R04)', () => {
+  it('законченный вопрос собеседника сам запроса не делает — ни сразу, ни потом', async () => {
+    const { service, calls, say, speak } = setup();
+    speak('Расскажите о своём опыте');
+    say('Расскажите о своём опыте работы в команде');
+    await settle();
+    await settle();
+    expect(calls).toHaveLength(0);
+    expect(service.state()).toMatchObject({ phase: 'waiting', answer: null });
+  });
+});
+
 describe('InterviewService: ручная генерация', () => {
-  // Сценарий брифа 1.
-  it('вопрос HR об опыте: последний вопрос интервьюера, ответ потоком, фаза «Готово»', async () => {
+  it('вопрос собеседника: последний его вопрос, ответ потоком, фаза «Готово», конспект и встроенный промпт в запросе', async () => {
     const { service, calls, chunks, say } = setup();
     say('Расскажите о своём профессиональном опыте');
     const result = service.generate({});
@@ -139,7 +165,8 @@ describe('InterviewService: ручная генерация', () => {
     await settle();
     expect(calls).toHaveLength(1);
     expect(latest(calls[0]!.req)).toBe('Расскажите о своём профессиональном опыте');
-    expect(calls[0]!.req.notes).toContain('DERUFA');
+    expect(calls[0]!.req.notes).toBe(`<notes>\n${NOTES}\n</notes>`);
+    expect(calls[0]!.req.system).toBe(SESSION_SYSTEM_PROMPT);
     calls[0]!.emit('Я три года ');
     calls[0]!.emit('вела команду в DERUFA.');
     calls[0]!.finish();
@@ -147,7 +174,25 @@ describe('InterviewService: ручная генерация', () => {
     expect(chunks.map((c) => c.text)).toEqual(['Я три года ', 'вела команду в DERUFA.']);
     const state = service.state();
     expect(state.phase).toBe('ready');
-    expect(state.answer).toMatchObject({ text: 'Я три года вела команду в DERUFA.', status: 'done', origin: 'manual', length: 'normal', question: 'Расскажите о своём профессиональном опыте', withScreen: false });
+    expect(state.answer).toMatchObject({ text: 'Я три года вела команду в DERUFA.', status: 'done', origin: 'manual', length: 'normal', question: 'Расскажите о своём профессиональном опыте', withScreen: false, startedAt: 1_000_000 });
+  });
+
+  it('«Как отвечать» — блоком после встроенного промпта', async () => {
+    const { service, calls } = setup({ instructions: 'Отвечай по-деловому' });
+    service.generate({ question: 'Кто вы?' });
+    await settle();
+    expect(calls[0]!.req.system).toBe(`${SESSION_SYSTEM_PROMPT}\n\n<user_instructions>\nОтвечай по-деловому\n</user_instructions>`);
+  });
+
+  it('разговор в запросе подписан «Я/Собеседник»', async () => {
+    const { service, calls, say } = setup();
+    say('Здравствуйте', { question: false });
+    say('Добрый день', { role: 'candidate', question: false });
+    say('Расскажите о себе');
+    service.generate({});
+    await settle();
+    expect(userText(calls[0]!.req)).toMatch(/<dialogue>\nСобеседник: Здравствуйте\nЯ: Добрый день\n<\/dialogue>/);
+    expect(latest(calls[0]!.req)).toBe('Расскажите о себе');
   });
 
   it('текст из поля важнее последнего вопроса; тайминги менеджера у такого ответа пустые', async () => {
@@ -177,21 +222,29 @@ describe('InterviewService: ручная генерация', () => {
     expect(service.state().answer).toMatchObject({ questionId: u.id, timings: { endDetectMs: 910, sttMs: 250, classifyMs: 0.4 } });
   });
 
-  it('отказы: нет вопроса, нет ключа, не закрыто предупреждение, режим урока', () => {
+  it('отказы: пустая лента и пустое поле, нет ключа, не закрыто предупреждение', () => {
     expect(setup().service.generate({})).toEqual({ refused: 'no-question' });
+    // Реплики только свои: собеседнику ещё нечего отвечать.
+    const own = setup();
+    own.say('Я готов начать', { role: 'candidate', question: false });
+    expect(own.service.generate({})).toEqual({ refused: 'no-question' });
     const noKey = setup({ key: null });
     noKey.say('Расскажите о себе');
     expect(noKey.service.generate({})).toEqual({ refused: 'no-key' });
+    const signedOut = setup({ key: null, source: 'chatgpt' });
+    expect(signedOut.service.generate({ question: 'Кто вы?' })).toEqual({ refused: 'signed-out' });
+    expect(signedOut.calls).toHaveLength(0);
     expect(setup({ warningSeen: false }).service.generate({ question: 'Кто вы?' })).toEqual({ refused: 'welcome' });
-    // Сценарий брифа 15: в режиме урока сервис собеседования не отвечает.
-    expect(setup({ mode: 'lesson' }).service.generate({ question: 'Кто вы?' })).toEqual({ refused: 'mode' });
   });
 
-  it('работает без прослушивания и без сеанса', async () => {
-    const { service, calls } = setup({ listening: false });
-    service.generate({ question: 'Кто вы?' });
+  it('вопроса не было — ответ на последнюю законченную реплику собеседника', async () => {
+    const { service, calls, say } = setup();
+    say('Мы делаем платёжный сервис', { question: false });
+    say('У нас какие-то сервисы на go', { id: 'n2', question: false });
+    service.generate({});
     await settle();
-    expect(calls).toHaveLength(1);
+    expect(latest(calls[0]!.req)).toBe('У нас какие-то сервисы на go');
+    expect(service.state().answer?.questionId).toBe('n2');
   });
 
   it('повторное нажатие на тот же вопрос — новый запрос', async () => {
@@ -219,7 +272,7 @@ describe('InterviewService: снимок', () => {
   });
 
   it('включён «Снимок к ответу» — ручной запрос со снимком', async () => {
-    const { service, calls, captures } = setup({ interview: { withScreen: true } });
+    const { service, calls, captures } = setup({ withScreen: true });
     service.generate({ question: 'Что на слайде?' });
     await settle();
     await settle();
@@ -231,8 +284,10 @@ describe('InterviewService: снимок', () => {
     expect(service.state().answer!.withScreen).toBe(true);
   });
 
-  it('сбой снимка — ответ без снимка, withScreen ложь', async () => {
-    const { service, calls } = setup({ interview: { withScreen: true }, capture: () => Promise.reject(new Error('нет разрешения')) });
+  it('сбой снимка — ответ без снимка, withScreen ложь, причина в ответе и журнале', async () => {
+    const lines: string[] = [];
+    installJournal({ log: (level, module, code) => lines.push(`${level} ${module} ${code}`), flush: async () => undefined, flushSync: () => undefined, read: async () => '', pending: () => 0, dir: '' });
+    const { service, calls } = setup({ withScreen: true, capture: () => Promise.reject(new ScreenError('no-screen-permission')) });
     service.generate({ question: 'Что на слайде?' });
     await settle();
     await settle();
@@ -240,181 +295,65 @@ describe('InterviewService: снимок', () => {
     calls[0]!.emit('Тут');
     calls[0]!.finish();
     await settle();
-    expect(service.state().answer!.withScreen).toBe(false);
+    expect(service.state().answer).toMatchObject({ withScreen: false, screenSkipped: 'no-screen-permission' });
+    expect(lines).toContain('warn screen no-screen-permission');
   });
 
-  it('автоответ — без снимка даже при включённом переключателе', async () => {
-    const { service, calls, captures, say } = setup({ interview: { withScreen: true, autoAnswer: true } });
-    say('Расскажите о своём опыте работы');
+  it('незнакомый сбой захвата — screen-failed', async () => {
+    const { service, calls } = setup({ withScreen: true, capture: () => Promise.reject(new Error('что-то')) });
+    service.generate({ question: 'Что на слайде?' });
     await settle();
-    expect(calls).toHaveLength(1);
-    expect(captures.count).toBe(0);
-    expect(service.state().answer!.origin).toBe('auto');
-  });
-});
-
-describe('InterviewService: автоответ', () => {
-  // Сценарии брифа 6 (вопрос без знаков, с ошибками распознавания) и 19.
-  it('законченный вопрос интервьюера — запрос сам', async () => {
-    const { calls, say } = setup({ interview: { autoAnswer: true } });
-    say('расскажите про работу в деруфе');
     await settle();
-    expect(calls).toHaveLength(1);
-    expect(latest(calls[0]!.req)).toBe('расскажите про работу в деруфе');
-  });
-
-  it('не срабатывает: выключено, режим урока, нет прослушивания, не вопрос, реплика кандидата, мало слов, старое', async () => {
-    const cases: { name: string; run: (s: ReturnType<typeof setup>) => void; opts?: Parameters<typeof setup>[0] }[] = [
-      { name: 'выключено', run: (s) => s.say('Расскажите о своём опыте'), opts: { interview: { autoAnswer: false } } },
-      { name: 'урок', run: (s) => s.say('Расскажите о своём опыте'), opts: { mode: 'lesson', interview: { autoAnswer: true } } },
-      { name: 'не слушаем', run: (s) => s.say('Расскажите о своём опыте'), opts: { listening: false, interview: { autoAnswer: true } } },
-      // Сценарий брифа 7: неполный вопрос менеджер закрывает с question: false.
-      { name: 'неполный', run: (s) => s.say('Расскажите как вы', { question: false }), opts: { interview: { autoAnswer: true } } },
-      { name: 'кандидат', run: (s) => s.say('Расскажите о своём опыте', { role: 'candidate', question: false }), opts: { interview: { autoAnswer: true } } },
-      { name: 'два слова', run: (s) => s.say('Почему DERUFA?'), opts: { interview: { autoAnswer: true } } },
-      { name: 'старое', run: (s) => s.say('Расскажите о своём опыте', { startedAt: clock.now - 70_000, endedAt: clock.now - 61_000 }), opts: { interview: { autoAnswer: true } } },
-    ];
-    for (const c of cases) {
-      const s = setup(c.opts);
-      c.run(s);
-      await settle();
-      expect(s.calls, c.name).toHaveLength(0);
-    }
-  });
-
-  it('один вопрос — одна автогенерация: тот же id и тот же текст не повторяются', async () => {
-    const { calls, say } = setup({ interview: { autoAnswer: true } });
-    say('Расскажите о своём опыте', { id: 'q1' });
-    await settle();
-    calls[0]!.emit('Я');
     calls[0]!.finish();
     await settle();
-    say('Расскажите о своём опыте', { id: 'q1' });
-    say('расскажите, о своём опыте!', { id: 'q2' });
-    await settle();
-    expect(calls).toHaveLength(1);
+    expect(service.state().answer!.screenSkipped).toBe('screen-failed');
   });
 
-  it(`не больше ${AUTO_ANSWER_SESSION_LIMIT} за сеанс, дальше autoLimitReached; reset снимает предел`, async () => {
-    const { service, calls, say } = setup({ interview: { autoAnswer: true } });
-    for (let i = 0; i < AUTO_ANSWER_SESSION_LIMIT + 2; i++) {
-      say(`Расскажите о проекте номер ${i}`);
-      await settle();
-      calls.at(-1)!.emit('Ответ');
-      calls.at(-1)!.finish();
-      await settle();
-    }
-    expect(calls).toHaveLength(AUTO_ANSWER_SESSION_LIMIT);
-    expect(service.state().autoLimitReached).toBe(true);
-    service.reset();
-    expect(service.state().autoLimitReached).toBe(false);
-  });
-
-  it('ошибка автоответа — фаза «Ошибка», повтора по кругу нет', async () => {
-    const { service, calls, say } = setup({ interview: { autoAnswer: true } });
-    say('Расскажите о своём опыте');
-    await settle();
-    calls[0]!.fail(new LlmError('overloaded'));
+  it('модель не приняла картинку — повтор без неё, пометка image-rejected', async () => {
+    const lines: string[] = [];
+    installJournal({ log: (level, module, code) => lines.push(`${level} ${module} ${code}`), flush: async () => undefined, flushSync: () => undefined, read: async () => '', pending: () => 0, dir: '' });
+    const { service, calls } = setup({ withScreen: true });
+    service.generate({ question: 'Что на слайде?' });
     await settle();
     await settle();
-    expect(service.state().phase).toBe('error');
-    expect(service.state().answer).toMatchObject({ status: 'error', error: 'overloaded' });
-    expect(calls).toHaveLength(1);
-  });
-
-  it('нет ключа — автоответ показывает ошибку, а не молчит', async () => {
-    const { service, calls, say } = setup({ key: null, interview: { autoAnswer: true } });
-    say('Расскажите о своём опыте');
+    expect(calls[0]!.req.messages[0]!.imageJpegBase64).toBe('IMG');
+    calls[0]!.rejectImage();
     await settle();
-    expect(calls).toHaveLength(0);
-    expect(service.state()).toMatchObject({ phase: 'error', answer: { status: 'error', error: 'no-key' } });
-  });
-
-  // Сценарий брифа 8.
-  it('несколько вопросов подряд: ответ на последний, прежний автозапрос отменён', async () => {
-    const { service, calls, chunks, say } = setup({ interview: { autoAnswer: true } });
-    say('Расскажите о своём опыте');
-    await settle();
-    calls[0]!.emit('Старое ');
-    say('А почему вы ушли из DERUFA?');
-    await settle();
-    expect(calls[0]!.signal.aborted).toBe(true);
-    calls[0]!.emit('позднее');
-    calls[1]!.emit('Я ушла из DERUFA ради роста.');
+    expect(calls).toHaveLength(2);
+    expect(calls[1]!.req.messages[0]!.imageJpegBase64).toBeUndefined();
+    calls[1]!.emit('Без картинки');
     calls[1]!.finish();
     await settle();
-    expect(service.state().answer).toMatchObject({ question: 'А почему вы ушли из DERUFA?', text: 'Я ушла из DERUFA ради роста.' });
-    expect(chunks.map((c) => c.text)).not.toContain('позднее');
-  });
-
-  // Сценарий брифа 9: интервьюер продолжил говорить во время автоответа.
-  it('продолжение речи интервьюера отменяет автоответ; ручной ответ оно не трогает', async () => {
-    const auto = setup({ interview: { autoAnswer: true } });
-    auto.say('Расскажите о своём опыте');
-    await settle();
-    auto.speak('и ещё');
-    expect(auto.calls[0]!.signal.aborted).toBe(true);
-    expect(auto.service.state().phase).toBe('listening');
-
-    const manual = setup();
-    manual.service.generate({ question: 'Расскажите о себе' });
-    await settle();
-    manual.speak('и ещё');
-    expect(manual.calls[0]!.signal.aborted).toBe(false);
+    expect(service.state().answer).toMatchObject({ text: 'Без картинки', status: 'done', withScreen: false, screenSkipped: 'image-rejected' });
+    expect(lines).toContain('warn screen image-rejected');
   });
 });
 
-describe('InterviewService: продолжение и шум во время автоответа', () => {
-  it('речь интервьюера без финала (шум, «угу») автоответ не отменяет, ответ остаётся', async () => {
-    const { service, calls, say, speak, quiet } = setup({ interview: { autoAnswer: true } });
-    say('Расскажите о своём опыте');
+describe('InterviewService: источник ответа', () => {
+  it('учётка и модель — от роутера; стоимость считается по модели', async () => {
+    const { service, calls, usages } = setup({ source: 'openai', model: 'gpt-4o' });
+    service.generate({ question: 'Кто вы?' });
     await settle();
-    speak();
-    expect(calls[0]!.signal.aborted).toBe(false);
-    quiet();
-    calls[0]!.emit('Я три года вела команду.');
-    calls[0]!.finish();
-    await settle();
-    expect(service.state().answer).toMatchObject({ status: 'done', text: 'Я три года вела команду.', question: 'Расскажите о своём опыте' });
-    expect(calls).toHaveLength(1);
+    expect(calls[0]!.cred).toEqual({ kind: 'api-key', value: 'key' });
+    expect(calls[0]!.req.model).toBe('gpt-4o');
+    expect(usages).toEqual(['gpt-4o']);
   });
 
-  it('продолжение с текстом отменяет автоответ; после его конца — новый запрос на «вопрос + продолжение»', async () => {
-    const { service, calls, say, speak } = setup({ interview: { autoAnswer: true } });
-    say('Расскажите о своём опыте', { id: 'q1' });
+  it('подписка: стоимость не считается; signed-out от API сообщает роутеру', async () => {
+    const { service, calls, usages, authFailures } = setup({ source: 'chatgpt', model: 'gpt-6.1-sol' });
+    service.generate({ question: 'Кто вы?' });
     await settle();
-    speak('ну кратко');
-    expect(calls[0]!.signal.aborted).toBe(true);
-    say('ну кратко про последний опыт', { id: 'c1', question: false });
+    expect(calls[0]!.cred.kind).toBe('bearer');
+    expect(usages).toEqual([]);
+    calls[0]!.fail(new LlmError('signed-out'));
     await settle();
-    expect(calls).toHaveLength(2);
-    expect(latest(calls[1]!.req)).toBe('Расскажите о своём опыте ну кратко про последний опыт');
-    expect(service.state().answer).toMatchObject({ origin: 'auto', questionId: 'c1' });
-    // Обе части — в вопросе, а не в истории.
-    expect(userText(calls[1]!.req)).not.toContain('Интервьюер: Расскажите о своём опыте');
-  });
-
-  it('продолжение — новый законченный вопрос: ответ только на него', async () => {
-    const { calls, say, speak } = setup({ interview: { autoAnswer: true } });
-    say('Расскажите о своём опыте');
-    await settle();
-    speak('А почему');
-    say('А почему вы ушли из DERUFA?');
-    await settle();
-    expect(calls).toHaveLength(2);
-    expect(latest(calls[1]!.req)).toBe('А почему вы ушли из DERUFA?');
-  });
-
-  it('возраст автоответа — от конца реплики: речь HR длиннее минуты ответ получает', async () => {
-    const { calls, say } = setup({ interview: { autoAnswer: true } });
-    say('Расскажите подробно о своём опыте в DERUFA', { startedAt: clock.now - 90_000, endedAt: clock.now });
-    await settle();
-    expect(calls).toHaveLength(1);
+    expect(service.state().answer).toMatchObject({ status: 'error', error: 'signed-out' });
+    expect(authFailures).toEqual(['chatgpt']);
   });
 });
 
 describe('InterviewService: ручной ответ на новую реплику', () => {
-  it('пустое поле и открытая реплика интервьюера с текстом — ответ на неё, а не на прошлый вопрос', async () => {
+  it('пустое поле и открытая реплика собеседника с текстом — ответ на неё, а не на прошлый вопрос', async () => {
     const { calls, say, speak, service } = setup();
     say('Расскажите о своём опыте');
     speak('а теперь про зарплату');
@@ -423,7 +362,7 @@ describe('InterviewService: ручной ответ на новую реплик
     expect(latest(calls[0]!.req)).toBe('а теперь про зарплату');
   });
 
-  it('пустое поле и законченная реплика интервьюера новее последнего вопроса — ответ на неё', async () => {
+  it('пустое поле и законченная реплика собеседника новее последнего вопроса — ответ на неё', async () => {
     const { calls, say, service } = setup();
     say('Расскажите о своём опыте');
     say('Это понятно', { role: 'candidate', question: false });
@@ -441,18 +380,6 @@ describe('InterviewService: ручной ответ на новую реплик
     service.generate({});
     await settle();
     expect(latest(calls[0]!.req)).toBe('Расскажите о своём опыте');
-  });
-
-  it('ответ вручную на открытую реплику: когда она закончится, автоответ его не подменяет', async () => {
-    const { calls, say, speak, service } = setup({ interview: { autoAnswer: true } });
-    speak('Расскажите о своём опыте');
-    service.generate({});
-    await settle();
-    say('Расскажите о своём опыте в DERUFA', { id: 'p1' });
-    await settle();
-    expect(calls).toHaveLength(1);
-    expect(latest(calls[0]!.req)).toBe('Расскажите о своём опыте');
-    expect(calls[0]!.signal.aborted).toBe(false);
   });
 });
 
@@ -501,7 +428,7 @@ describe('InterviewService: отмена и варианты', () => {
     expect(latest(calls[1]!.req)).toBe('Расскажите о своём опыте');
     expect(calls[1]!.req.maxTokens).toBe(400);
     expect(calls[0]!.req.maxTokens).toBe(800);
-    const historyOf = (req: LlmRequest) => /<interview_history>[\s\S]*?<\/interview_history>/.exec(userText(req))![0];
+    const historyOf = (req: LlmRequest) => /<dialogue>[\s\S]*?<\/dialogue>/.exec(userText(req))![0];
     expect(historyOf(calls[1]!.req)).toBe(historyOf(calls[0]!.req));
     calls[1]!.emit('Коротко');
     calls[1]!.finish();
@@ -585,20 +512,6 @@ describe('InterviewService: проверка ответа', () => {
     expect(service.state().answer).toMatchObject({ insufficient: true, text: 'С этим я работала меньше, чем хотелось бы.' });
   });
 
-  // Сценарий брифа 2 и 6: компания в вопросе русскими буквами, в ответе её нет.
-  it('компания из вопроса не названа в ответе — пометка; мета-ответ помечен', async () => {
-    const { service, calls } = setup();
-    service.generate({ question: 'чем вы занимались в деруфе' });
-    await settle();
-    calls[0]!.emit('На экране открыт ChatGPT. Ошибок в вопросе нет.');
-    calls[0]!.finish();
-    await settle();
-    calls[1]!.emit('На экране всё ещё ChatGPT.');
-    calls[1]!.finish();
-    await settle();
-    expect(service.state().answer).toMatchObject({ missingCompany: 'DERUFA', meta: true });
-  });
-
   // История 29, уточнение 45: комментарий вместо реплики — один повтор с напоминанием.
   it('мета-ответ — один повтор под новым id с напоминанием; system и кэшируемый блок те же; показан итог', async () => {
     const { service, calls, states } = setup();
@@ -670,13 +583,12 @@ describe('InterviewService: проверка ответа', () => {
     expect(service.state().answer).toMatchObject({ status: 'error', error: 'network' });
   });
 
-  // Сценарии брифа 4 и 5: зарплата и релокация из профиля.
-  it('числа не из профиля помечены, из профиля — нет; зарплата и релокация идут в запрос', async () => {
+  it('числа не из конспекта и разговора помечены, из конспекта — нет', async () => {
     const { service, calls } = setup();
     service.generate({ question: 'Какие у вас зарплатные ожидания и готовы ли к переезду?' });
     await settle();
     expect(calls[0]!.req.notes).toContain('от 250 000 рублей');
-    expect(calls[0]!.req.notes).toContain('готова к релокации в Казань');
+    expect(calls[0]!.req.notes).toContain('Готова к релокации в Казань');
     calls[0]!.emit('Рассчитываю от 250 000 рублей, на прошлом месте рост был 40%. Переезд в Казань подходит.');
     calls[0]!.finish();
     await settle();
@@ -694,7 +606,7 @@ describe('InterviewService: проверка ответа', () => {
 });
 
 describe('InterviewService: прочее', () => {
-  it('скопировать — текст реплики в буфер; без реплики — false', async () => {
+  it('скопировать — только фраза, без опор; без ответа — false', async () => {
     const { service, calls, clipboard } = setup();
     expect(service.copy()).toBe(false);
     service.generate({ question: 'Расскажите о себе' });
@@ -703,19 +615,39 @@ describe('InterviewService: прочее', () => {
     calls[0]!.finish();
     await settle();
     expect(service.copy()).toBe(true);
-    expect(clipboard).toEqual(['Я Анна.']);
+    service.generate({ question: 'Чем занимались?' });
+    await settle();
+    calls[1]!.emit('Я вела команду платформы.\n\nОпоры:\n- 6 человек\n- DERUFA');
+    calls[1]!.finish();
+    await settle();
+    expect(service.state().answer!.text).toBe('Я вела команду платформы.\n\nОпоры:\n- 6 человек\n- DERUFA');
+    expect(service.copy()).toBe(true);
+    expect(clipboard).toEqual(['Я Анна.', 'Я вела команду платформы.']);
   });
 
-  it('прежние ответы уходят в следующий запрос', async () => {
+  it('прежние ответы уходят в следующий запрос — фразой, без опор', async () => {
     const { service, calls } = setup();
     service.generate({ question: 'Кто вы по профессии?' });
     await settle();
-    calls[0]!.emit('Я тимлид.');
+    calls[0]!.emit('Я тимлид.\n\nОпоры:\n- опора-секрет');
     calls[0]!.finish();
     await settle();
     service.generate({ question: 'Сколько лет опыта?' });
     await settle();
-    expect(userText(calls[1]!.req)).toMatch(/<earlier_suggestions>[\s\S]*Кто вы по профессии\?[\s\S]*Я тимлид\.[\s\S]*<\/earlier_suggestions>/);
+    expect(userText(calls[1]!.req)).toMatch(/<earlier_answers>[\s\S]*Кто вы по профессии\?[\s\S]*Я тимлид\.[\s\S]*<\/earlier_answers>/);
+    expect(userText(calls[1]!.req)).not.toContain('опора-секрет');
+  });
+
+  it('конспект не собрался — ошибка context-failed, запроса нет', async () => {
+    const { service, calls } = setup({
+      notes: () => {
+        throw new Error('сбой');
+      },
+    });
+    service.generate({ question: 'Кто вы?' });
+    await settle();
+    expect(calls).toHaveLength(0);
+    expect(service.state().answer).toMatchObject({ status: 'error', error: 'context-failed' });
   });
 
   it('reset — отменяет запрос, стирает ответ и диалог', async () => {
@@ -729,17 +661,7 @@ describe('InterviewService: прочее', () => {
     expect(service.state()).toMatchObject({ phase: 'waiting', answer: null, history: [] });
   });
 
-  it('setRole — через менеджер диалога, состояние уходит в окно', () => {
-    const { service, states, say } = setup();
-    const u = say('Как вы оцениваете свой опыт?', { role: 'candidate', question: false });
-    const before = states.length;
-    expect(service.setRole(u.id, 'interviewer')).toBe(true);
-    expect(states.length).toBeGreaterThan(before);
-    expect(service.state().question?.id).toBe(u.id);
-    expect(service.setRole('нет', 'interviewer')).toBe(false);
-  });
-
-  it('журнал: только коды, ни слова из вопроса, ответа и профиля', async () => {
+  it('журнал: только коды, ни слова из вопроса, ответа и конспекта', async () => {
     const lines: string[] = [];
     const sink: Journal = { log: (level, module, code, message) => lines.push([level, module, code, message ?? ''].join(' ')), flush: async () => undefined, flushSync: () => undefined, read: async () => '', pending: () => 0, dir: '' };
     installJournal(sink);

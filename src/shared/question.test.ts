@@ -1,46 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isIncompleteUtterance, isInterviewQuestion, looksLikeQuestion, normalizeQuestion } from './question';
-
-describe('looksLikeQuestion — режим урока', () => {
-  it('прежнее правило: знак вопроса или вопросительное слово в начале', () => {
-    expect(looksLikeQuestion('Сколько будет два плюс два?')).toBe(true);
-    expect(looksLikeQuestion('почему дробь не сокращается')).toBe(true);
-    expect(looksLikeQuestion('Понятно, спасибо.')).toBe(false);
-    expect(looksLikeQuestion('Я понял, спасибо большое.')).toBe(false);
-  });
-
-  it('G02: частицы «а, и, ну, так, хорошо, скажите» перед вопросительным словом', () => {
-    expect(looksLikeQuestion('а почему дробь не сокращается')).toBe(true);
-    expect(looksLikeQuestion('И что тогда будет')).toBe(true);
-    expect(looksLikeQuestion('ну как это решать')).toBe(true);
-    expect(looksLikeQuestion('Так, где здесь ошибка')).toBe(true);
-    expect(looksLikeQuestion('хорошо а сколько ещё задач')).toBe(true);
-    expect(looksLikeQuestion('скажите почему так')).toBe(true);
-  });
-
-  it('G02: просьбы «расскажи(те), объясни(те)»', () => {
-    expect(looksLikeQuestion('расскажите про дроби')).toBe(true);
-    expect(looksLikeQuestion('Объясни ещё раз')).toBe(true);
-    expect(looksLikeQuestion('а объясните последний шаг')).toBe(true);
-  });
-
-  it('частица без вопроса — не вопрос', () => {
-    expect(looksLikeQuestion('ну понятно')).toBe(false);
-    expect(looksLikeQuestion('а я понял')).toBe(false);
-    expect(looksLikeQuestion('хорошо')).toBe(false);
-  });
-
-  it('союз «так как» и «ну что ж», «ну что, начнём» — не вопрос ученика', () => {
-    expect(looksLikeQuestion('так как знаменатель общий, складываем числители')).toBe(false);
-    expect(looksLikeQuestion('а так как тут минус, знак меняется')).toBe(false);
-    expect(looksLikeQuestion('ну что ж')).toBe(false);
-    expect(looksLikeQuestion('ну что, начнём')).toBe(false);
-    expect(looksLikeQuestion('ну что начнем')).toBe(false);
-    // Вопрос с «так, как…» и «ну что…» остаётся вопросом.
-    expect(looksLikeQuestion('так, как это решать')).toBe(true);
-    expect(looksLikeQuestion('ну что тут не так')).toBe(true);
-  });
-});
+import { isIncompleteUtterance, isInterviewQuestion, normalizeQuestion } from './question';
 
 describe('isInterviewQuestion', () => {
   it('вопросы HR без знаков: императивы, частицы, вопросительные слова', () => {
@@ -89,6 +48,16 @@ describe('isInterviewQuestion', () => {
     expect(isInterviewQuestion('мы созвонимся когда будет решение')).toBe(false);
     expect(isInterviewQuestion('вы работали как аналитик')).toBe(false);
     expect(isInterviewQuestion('my name is anna and i lead the team')).toBe(false);
+  });
+
+  // G01: неопределённые местоимения («какие-то», «кто-то», «где-нибудь», «чем угодно») — не вопрос.
+  it('неопределённые «-то», «-нибудь», «угодно» вопроса не делают; настоящие вопросы с теми же словами — вопрос', () => {
+    expect(isInterviewQuestion('у нас какие-то сервисы на go')).toBe(false);
+    expect(isInterviewQuestion('работаем с чем угодно')).toBe(false);
+    expect(isInterviewQuestion('кто-то из команды')).toBe(false);
+    expect(isInterviewQuestion('где-нибудь в облаке')).toBe(false);
+    expect(isInterviewQuestion('какие сервисы у вас на go?')).toBe(true);
+    expect(isInterviewQuestion('с чем вы работаете')).toBe(true);
   });
 
   it('«ну что ж» и «так как» в начале — не вопрос', () => {

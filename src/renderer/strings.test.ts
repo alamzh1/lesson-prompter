@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { currentLanguage, dictionaries, hotkeyLabel, reasonText, screenSkippedText, setLanguage, strings, sttErrorText } from './strings';
+import { currentLanguage, dictionaries, hotkeyLabel, reasonText, setLanguage, strings, sttErrorText } from './strings';
 
 type Tree = { [key: string]: unknown };
 const isTree = (v: unknown): v is Tree => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -42,22 +42,21 @@ describe('тексты интерфейса: русский и английск�
     expect(dictionaries.en.settings.soundTestHelp).toMatch(/not saved/);
   });
 
-  it('предупреждение и подсказка кнопки честно говорят: снимок уходит при каждом ответе', () => {
-    expect(dictionaries.ru.welcome.cloud).toMatch(/кажд.*«Дать ответ».*снимок/is);
+  // G04: снимок — переключателем, по умолчанию выключен; без нажатия ничего не уходит.
+  it('предупреждение говорит: только по нажатию, снимок — только если включить; меток урока и автоподсказки нет', () => {
+    expect(dictionaries.ru.welcome.cloud).toMatch(/Только когда вы нажимаете «Дать ответ»/);
+    expect(dictionaries.ru.welcome.cloud).toMatch(/Снимок основного монитора уходит .*только если вы включите «Снимок к ответу»/s);
     expect(dictionaries.ru.welcome.cloud).toMatch(/Anthropic/);
-    expect(dictionaries.en.welcome.cloud).toMatch(/every.*"Get answer".*screenshot/is);
-    expect(dictionaries.ru.tips.ask('X')).toMatch(/снимок основного монитора/);
-    expect(dictionaries.en.tips.ask('X')).toMatch(/screenshot of the main monitor/);
+    expect(dictionaries.ru.welcome.cloud).not.toMatch(/Автоподсказк/);
+    expect(dictionaries.en.welcome.cloud).toMatch(/Only when you press "Get answer".*only if you turn on "Screenshot with answer"/s);
+    expect(dictionaries.ru.tips.ask('X')).not.toMatch(/снимок/);
   });
 
-  it('ответ без снимка: причина, для разрешения куда идти; на обоих языках', () => {
-    expect(screenSkippedText('no-screen-permission', true)).toMatch(/без снимка.*Запись экрана/is);
-    expect(screenSkippedText('no-screen-permission', true)).toMatch(/Системные настройки/);
-    expect(screenSkippedText('no-screen-permission', false)).toMatch(/без снимка/i);
-    expect(screenSkippedText('screen-failed', true)).toMatch(/без снимка/i);
-    setLanguage('en');
-    expect(screenSkippedText('no-screen-permission', true)).toMatch(/without a screenshot.*Screen Recording/is);
-    expect(screenSkippedText('screen-failed', true)).toMatch(/without a screenshot/i);
+  it('лента и экспорт подписаны «Я/Собеседник»; пустое поле без собеседника — понятный отказ', () => {
+    expect(dictionaries.ru.audio.source).toEqual({ teacher: 'Я', student: 'Собеседник' });
+    expect([dictionaries.ru.exportDoc.teacher, dictionaries.ru.exportDoc.student]).toEqual(['Я', 'Собеседник']);
+    expect(dictionaries.en.audio.source).toEqual({ teacher: 'Me', student: 'Other side' });
+    expect(dictionaries.ru.interview.refused['no-question']).toBe('Пока нечего отвечать: собеседник ещё ничего не сказал. Впишите вопрос в поле.');
   });
 
   it('повреждённая модель: понятный текст с действием, на обоих языках', () => {
@@ -87,9 +86,9 @@ describe('тексты интерфейса: русский и английск�
   it('функции-тексты английского при вызове тоже без русских букв', () => {
     const en = dictionaries.en;
     const samples = [
-      en.tips.ask('Cmd+K'), en.chat.contextUsed(['a']), en.stt.retrying(3, 4), en.stt.lost(5), en.settings.hotkeysBusy('toggle'), en.settings.hotkeyErrors.duplicate('x'),
+      en.tips.ask('Cmd+K'), en.interview.numbersMark('5'), en.stt.retrying(3, 4), en.stt.lost(5), en.settings.hotkeysBusy('toggle'), en.settings.hotkeyErrors.duplicate('x'),
       en.settings.exportDone('a.md'), en.exported('a.md'), en.wizard.step(1, 4), en.exportDoc.counts(1, 2), en.settings.soundFailed('Teacher', 'no access'),
-      en.notes.emptyHelp('Open', 'a', 'b', 'c'), en.settings.autoHintWarning, en.chat.autoHintLimit,
+      en.notes.emptyHelp('Open', 'a', 'b', 'c'), en.interview.tips.generate('Cmd+Enter'),
     ];
     for (const text of samples) expect(CYRILLIC.test(text), text).toBe(false);
   });
@@ -103,10 +102,10 @@ describe('тексты интерфейса: русский и английск�
     expect(strings.settings).toBe(section);
     expect(section.title).toBe('Settings');
     expect(strings.tips.ask('X')).toContain('From anywhere');
-    expect(strings.wizard.steps).toEqual(['Keys and speech', 'Permissions', 'Sound check', 'Invisibility check']);
+    expect(strings.wizard.steps).toEqual(['Where answers come from', 'Permissions', 'Sound check', 'Invisibility check']);
     setLanguage('ru');
     expect(section.title).toBe('Настройки');
-    expect(strings.wizard.steps[0]).toBe('Ключи и речь');
+    expect(strings.wizard.steps[0]).toBe('Откуда брать ответы');
   });
 
   it('функции, которые строят текст из живого набора, следуют за языком', () => {

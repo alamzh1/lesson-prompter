@@ -1,25 +1,25 @@
 import { useEffect, useState } from 'react';
 import type { AudioDevice } from '../shared/audio';
-import type { PublicSettings, SaveKeyError } from '../shared/ipc';
+import type { HintErrorCode, PublicSettings, SaveKeyError } from '../shared/ipc';
+import { ANSWER_SOURCES, answerSourceLabel, type AnswerSource } from '../shared/answer-source';
 import { isSttKeyProvider, sttLanguageMismatch, STT_LANGUAGES, STT_PROVIDERS, type SttKeyProvider } from '../shared/stt';
 import { WHISPER_MODELS, type WhisperInstallError, type WhisperPlan, type WhisperProgress } from '../shared/whisper';
-import { ANSWER_FORMATS, ANSWER_LENGTHS, DEFAULT_PROFILE_ID, MAX_REPLICA_COUNT, MODELS } from '../shared/llm';
+import { ANSWER_LENGTHS, MODELS, modelPrice } from '../shared/llm';
+import { END_PAUSE_MAX_MS, END_PAUSE_MIN_MS, MAX_ANSWER_INSTRUCTIONS } from '../shared/interview';
 import type { CostState } from '../shared/session';
+import { ChatgptModels, ChatgptSignIn } from './ChatgptSection';
 import { GigaamSetup } from './GigaamSetup';
 import { vocabularyNote } from './status-line';
-import { strings } from './strings';
+import { hintErrorText, strings } from './strings';
 import { Tooltip } from './Tooltip';
 import { applyAppearance } from './appearance';
 import { DataSection } from './DataSection';
 import { HotkeysSection } from './HotkeysSection';
-import { InterviewSection } from './InterviewSection';
 import { SoundTest } from './SoundTest';
 import { ViewSection } from './ViewSection';
 
 const t = strings.settings;
 const COST_POLL_MS = 1000;
-/** Общий профиль хранится с русским названием по умолчанию: на английском показываем перевод, пока название не меняли. */
-const profileTitle = (profile: { id: string; name: string } | undefined): string => (profile === undefined ? '' : profile.id === DEFAULT_PROFILE_ID && profile.name === 'Общий' ? t.profileGeneral : profile.name);
 const usd = (value: number) => `$${value.toFixed(value < 1 ? 4 : 2)}`;
 
 function CostPanel() {
@@ -69,6 +69,107 @@ function WhisperStatusLines({ plan, onLoad }: { plan: WhisperPlan | null; onLoad
   );
 }
 
+type OpenAiModels = { state: 'idle' | 'loading' } | { state: 'ready'; models: { id: string; label: string }[]; defaultModel: string } | { state: 'error'; error: HintErrorCode };
+
+/** Ключ OpenAI и модель для ответов. Ключ — тот же файл, что у распознавания OpenAI (R14.1). */
+function OpenAiAnswerSection({ settings, setSettings, refresh }: { settings: PublicSettings; setSettings(next: PublicSettings): void; refresh(): void }) {
+  const [key, setKey] = useState('');
+  const [keyError, setKeyError] = useState<SaveKeyError | null>(null);
+  const [models, setModels] = useState<OpenAiModels>({ state: 'idle' });
+  const hasKey = settings.hasOpenAiKey;
+
+  const load = () => {
+    setModels({ state: 'loading' });
+    void window.api.openaiModels().then((result) => setModels(result.ok ? { state: 'ready', models: result.models, defaultModel: result.defaultModel } : { state: 'error', error: result.error }));
+  };
+  useEffect(() => {
+    if (hasKey) load();
+    else setModels({ state: 'idle' });
+  }, [hasKey]);
+
+  const save = async () => {
+    const result = await window.api.saveOpenAiKey(key);
+    setKeyError(result.error ?? null);
+    if (result.ok) {
+      setKey('');
+      refresh();
+    }
+  };
+  const chosen = settings.openaiModel ?? (models.state === 'ready' ? models.defaultModel : settings.answer.model);
+  const pick = (id: string) => {
+    setSettings({ ...settings, openaiModel: id, answer: { ...settings.answer, model: id, modelLabel: id } });
+    void window.api.setSettings({ openaiModel: id }).then(setSettings);
+  };
+
+  return (
+    <>
+      <section className="field">
+        <label htmlFor="openai-key">{t.openaiAnswerKeyLabel}</label>
+        <p className="key-state" data-testid="openai-key-state">
+          {hasKey ? t.keySaved : t.keyMissing}
+        </p>
+        {settings.damagedKeys.openai && (
+          <p className="warning" data-testid="openai-key-damaged">
+            {t.keyDamaged}
+          </p>
+        )}
+        <div className="row">
+          <input
+            id="openai-key"
+            type="password"
+            data-testid="openai-key"
+            value={key}
+            placeholder={t.keyPlaceholder}
+            autoComplete="off"
+            spellCheck={false}
+            onChange={(event) => setKey(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter' && key) void save();
+            }}
+          />
+          <button className="button-primary" data-testid="save-openai-key" disabled={!key} onClick={() => void save()}>
+            {t.saveKey}
+          </button>
+          {hasKey && (
+            <button className="button-quiet" data-testid="delete-openai-key" onClick={() => void window.api.deleteOpenAiKey().then(refresh)}>
+              {t.deleteKey}
+            </button>
+          )}
+        </div>
+        {keyError && (
+          <p className="warning" data-testid="openai-key-error">
+            {t.keyErrors[keyError]}
+          </p>
+        )}
+        <p className="muted">{t.openaiAnswerKeyHelp}</p>
+      </section>
+
+      <fieldset className="field" data-testid="openai-models">
+        <legend>{t.openaiModelLabel}</legend>
+        {!hasKey && <p className="muted">{t.openaiModelsNeedKey}</p>}
+        {models.state === 'loading' && <p className="muted" data-testid="openai-models-loading">{t.openaiModelsLoading}</p>}
+        {models.state === 'error' && (
+          <p className="warning" data-testid="openai-models-error">
+            {t.openaiModelsFailed(hintErrorText({ code: models.error }, 'openai'))}{' '}
+            <button className="button-link" data-testid="openai-models-retry" onClick={load}>
+              {t.openaiModelsRetry}
+            </button>
+          </p>
+        )}
+        {models.state === 'ready' &&
+          models.models.map((model) => (
+            <label className="radio" key={model.id}>
+              <input type="radio" name="openai-model" data-testid={`openai-model-${model.id}`} checked={chosen === model.id} onChange={() => pick(model.id)} />
+              <span>{model.label}</span>
+              {model.id === models.defaultModel && <span className="muted">{t.openaiModelDefault}</span>}
+              {!modelPrice(model.id) && <span className="muted">{t.openaiModelUnpriced}</span>}
+            </label>
+          ))}
+      </fieldset>
+    </>
+  );
+}
+
 /**
  * Отдельное защищённое окно. Выбор модели — переключатели, а не <select>: выпадающий список
  * рисуется системным окном, которое защита от захвата не закрывает, как и атрибут title.
@@ -82,12 +183,12 @@ export function SettingsApp() {
   };
   const [key, setKey] = useState('');
   const [keyError, setKeyError] = useState<SaveKeyError | null>(null);
-  const [prompt, setPrompt] = useState('');
-  const [promptSaved, setPromptSaved] = useState(false);
+  const [instructions, setInstructions] = useState('');
+  const [instructionsSaved, setInstructionsSaved] = useState(false);
+  const [pause, setPause] = useState('');
   const [devices, setDevices] = useState<AudioDevice[]>([]);
   const [sttKey, setSttKey] = useState('');
   const [sttKeyError, setSttKeyError] = useState<SaveKeyError | null>(null);
-  const [newProfile, setNewProfile] = useState('');
   const [vocabulary, setVocabulary] = useState('');
   const [vocabularySaved, setVocabularySaved] = useState(false);
   const [plan, setPlan] = useState<WhisperPlan | null>(null);
@@ -98,10 +199,13 @@ export function SettingsApp() {
   useEffect(() => {
     void window.api.getSettings().then((s) => {
       setSettings(s);
-      setPrompt(s.systemPrompt);
+      setInstructions(s.answerInstructions);
       setVocabulary(s.vocabulary);
+      setPause(String(s.interview.endPauseMs));
     });
     const offProgress = window.api.onWhisperProgress((progress) => setInstalling(progress));
+    // Вход идёт в браузере, а токен обновляется сам: состояние приходит из main, а не из этого окна.
+    const offChatgpt = window.api.onChatgptAuth(() => void window.api.getSettings().then(setSettings));
     void window.api.audioDevices().then(setDevices, () => setDevices([]));
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') void window.api.closeSettings();
@@ -109,6 +213,7 @@ export function SettingsApp() {
     window.addEventListener('keydown', onKeyDown);
     return () => {
       offProgress();
+      offChatgpt();
       window.removeEventListener('keydown', onKeyDown);
     };
   }, []);
@@ -125,6 +230,12 @@ export function SettingsApp() {
       setKey('');
       refresh();
     }
+  };
+
+  // Сразу на экране; идущий ответ main отменит сам (R11.1).
+  const pickSource = (source: AnswerSource) => {
+    setSettings({ ...settings, answer: { ...settings.answer, source } });
+    void window.api.setSettings({ answerSource: source }).then(setSettings);
   };
 
   const keyProvider = (settings.sttProvider === 'openai' ? 'openai' : 'deepgram') satisfies SttKeyProvider;
@@ -161,21 +272,27 @@ export function SettingsApp() {
     setPlan({ ...plan, status: result.status });
   };
 
-  // Сразу на экране: управляемый переключатель иначе откатывался бы до ответа main.
-  const patchProfiles = async (patch: Parameters<typeof window.api.setSettings>[0], optimistic?: Partial<PublicSettings>) => {
-    if (optimistic) setSettings({ ...settings, ...optimistic });
-    const next = await window.api.setSettings(patch);
+  const saveInstructions = async (value: string) => {
+    const next = await window.api.setSettings({ answerInstructions: value });
     setSettings(next);
-    setPrompt(next.systemPrompt);
-    setPromptSaved(false);
+    setInstructions(next.answerInstructions);
+    setInstructionsSaved(true);
   };
-  const profile = settings.profiles.find((p) => p.id === settings.activeProfileId) ?? settings.profiles[0];
-
-  const savePrompt = async (value: string) => {
-    setPrompt(value);
-    setSettings(await window.api.setSettings({ systemPrompt: value }));
-    setPromptSaved(true);
+  // Сразу на экране: управляемый переключатель иначе откатывался бы до ответа main.
+  const patchInterview = (interview: NonNullable<Parameters<typeof window.api.setSettings>[0]['interview']>) => {
+    setSettings({ ...settings, interview: { ...settings.interview, ...interview } });
+    void window.api.setSettings({ interview }).then((next) => {
+      setSettings(next);
+      setPause(String(next.interview.endPauseMs));
+    });
   };
+  const commitPause = () => {
+    const value = Number(pause);
+    if (!Number.isFinite(value) || pause.trim() === '') setPause(String(settings.interview.endPauseMs));
+    else if (value !== settings.interview.endPauseMs) patchInterview({ endPauseMs: value });
+  };
+  // Перенесённый из предметов текст длиннее предела: его показываем целиком, предел — не меньше его длины.
+  const instructionsLimit = Math.max(MAX_ANSWER_INSTRUCTIONS, settings.answerInstructions.length);
 
   return (
     <main className="settings" data-testid="settings">
@@ -189,7 +306,7 @@ export function SettingsApp() {
         </Tooltip>
       </header>
       <nav className="settings-nav" aria-label={t.nav.label} data-testid="settings-nav">
-        {(['ai', 'interview', 'speech', 'hotkeys', 'view', 'data'] as const).map((id) => (
+        {(['ai', 'speech', 'hotkeys', 'view', 'data'] as const).map((id) => (
           <button key={id} className="button-quiet" data-testid={`nav-${id}`} onClick={() => document.getElementById(`section-${id}`)?.scrollIntoView({ block: 'start' })}>
             {t.nav[id]}
           </button>
@@ -197,6 +314,34 @@ export function SettingsApp() {
       </nav>
       <h2 id="section-ai" data-testid="section-ai">{t.section}</h2>
 
+      <fieldset className="field" data-testid="answer-sources">
+        <legend>{t.sourceLabel}</legend>
+        {ANSWER_SOURCES.map((source) => (
+          <label className="radio" key={source}>
+            <input type="radio" name="answer-source" data-testid={`source-${source}`} checked={settings.answer.source === source} onChange={() => pickSource(source)} />
+            <span>{t.sources[source]}</span>
+            <span className="muted">{t.sourceNotes[source]}</span>
+          </label>
+        ))}
+        <p className={settings.answer.ready ? 'key-state' : 'warning'} data-testid="source-state">
+          {settings.answer.ready ? t.sourceReady(answerSourceLabel(settings.answer)) : t.sourceNotReady}
+        </p>
+        <p className="muted" data-testid="claude-note">
+          {t.claudeNote}
+        </p>
+      </fieldset>
+
+      {settings.answer.source === 'chatgpt' && (
+        <>
+          <ChatgptSignIn settings={settings} onSettings={setSettings} />
+          <ChatgptModels settings={settings} onSettings={setSettings} />
+        </>
+      )}
+
+      {settings.answer.source === 'openai' && <OpenAiAnswerSection settings={settings} setSettings={setSettings} refresh={refresh} />}
+
+      {settings.answer.source === 'anthropic' && (
+      <>
       <section className="field">
         <label htmlFor="api-key">{t.keyLabel}</label>
         <p className="key-state" data-testid="key-state">
@@ -269,123 +414,121 @@ export function SettingsApp() {
           </label>
         ))}
       </fieldset>
-
-      <h2>{t.profileSection}</h2>
-
-      <fieldset className="field" data-testid="profiles">
-        <legend>{t.profileLabel}</legend>
-        {settings.profiles.map((item) => (
-          <label className="radio" key={item.id}>
-            <input type="radio" name="profile" data-testid={`profile-${item.id}`} checked={item.id === settings.activeProfileId} onChange={() => void patchProfiles({ activeProfileId: item.id }, { activeProfileId: item.id })} />
-            <span>{profileTitle(item)}</span>
-          </label>
-        ))}
-        <div className="row">
-          <input data-testid="profile-new-name" aria-label={t.profileName} value={newProfile} placeholder={t.profileNew} spellCheck={false} onChange={(event) => setNewProfile(event.target.value)} />
-          <button
-            className="button-quiet"
-            data-testid="profile-add"
-            disabled={!newProfile.trim()}
-            onClick={() => {
-              void patchProfiles({ addProfile: newProfile });
-              setNewProfile('');
-            }}
-          >
-            {t.profileAdd}
-          </button>
-          {settings.activeProfileId !== DEFAULT_PROFILE_ID && (
-            <button className="button-quiet" data-testid="profile-delete" onClick={() => void patchProfiles({ deleteProfile: settings.activeProfileId })}>
-              {t.profileDelete}
-            </button>
-          )}
-        </div>
-      </fieldset>
-
-      {profile && (
-        <>
-          <fieldset className="field">
-            <legend>{t.lengthLabel}</legend>
-            {ANSWER_LENGTHS.map((length) => (
-              <label className="radio" key={length}>
-                <input type="radio" name="length" data-testid={`length-${length}`} checked={profile.length === length} onChange={() => void patchProfiles({ profile: { id: profile.id, length } }, { profiles: settings.profiles.map((p) => (p.id === profile.id ? { ...p, length } : p)) })} />
-                <span>{t.lengths[length]}</span>
-              </label>
-            ))}
-          </fieldset>
-          <fieldset className="field">
-            <legend>{t.formatLabel}</legend>
-            {ANSWER_FORMATS.map((format) => (
-              <label className="radio" key={format}>
-                <input type="radio" name="format" data-testid={`format-${format}`} checked={profile.format === format} onChange={() => void patchProfiles({ profile: { id: profile.id, format } }, { profiles: settings.profiles.map((p) => (p.id === profile.id ? { ...p, format } : p)) })} />
-                <span>{t.formats[format]}</span>
-              </label>
-            ))}
-          </fieldset>
-        </>
+      </>
       )}
 
+      <h2 id="section-answer" data-testid="section-answer">{t.answerSection}</h2>
+
       <section className="field">
-        <label htmlFor="system-prompt">{t.promptLabel}</label>
+        <label htmlFor="answer-instructions">{t.instructionsLabel}</label>
         <textarea
-          id="system-prompt"
-          data-testid="system-prompt"
+          id="answer-instructions"
+          data-testid="answer-instructions"
           rows={6}
-          value={prompt}
+          value={instructions}
+          maxLength={instructionsLimit}
+          placeholder={t.instructionsPlaceholder}
           spellCheck={false}
           onChange={(event) => {
-            setPrompt(event.target.value);
-            setPromptSaved(false);
+            setInstructions(event.target.value);
+            setInstructionsSaved(false);
           }}
         />
         <div className="row">
-          <button className="button-primary" data-testid="save-prompt" onClick={() => void savePrompt(prompt)}>
-            {t.promptSave}
+          <button className="button-primary" data-testid="save-instructions" onClick={() => void saveInstructions(instructions)}>
+            {t.instructionsSave}
           </button>
-          <button className="button-quiet" data-testid="reset-prompt" onClick={() => void savePrompt(settings.defaultSystemPrompt)}>
-            {t.promptReset}
-          </button>
-          {promptSaved && <span className="muted">{t.promptSaved}</span>}
+          <span className="muted" data-testid="instructions-count">
+            {t.instructionsCount(instructions.length, instructionsLimit)}
+          </span>
+          {instructionsSaved && <span className="muted" data-testid="instructions-saved">{t.instructionsSaved}</span>}
         </div>
+        <p className="muted">{t.instructionsHelp}</p>
       </section>
 
-      <h2>{t.contextSection}</h2>
-
       <section className="field">
-        <label htmlFor="replica-count">{t.replicaLabel}</label>
-        <input
-          id="replica-count"
-          type="number"
-          min={0}
-          max={MAX_REPLICA_COUNT}
-          data-testid="replica-count"
-          value={settings.replicaCount}
+        <label htmlFor="vocabulary">{t.vocabularyLabel}</label>
+        <textarea
+          id="vocabulary"
+          data-testid="vocabulary"
+          rows={4}
+          value={vocabulary}
+          placeholder={t.vocabularyPlaceholder}
+          spellCheck={false}
           onChange={(event) => {
-            if (event.target.value === '') return;
-            setSettings({ ...settings, replicaCount: Number(event.target.value) });
-            void window.api.setSettings({ replicaCount: Number(event.target.value) }).then(setSettings);
+            setVocabulary(event.target.value);
+            setVocabularySaved(false);
           }}
         />
-        <p className="muted">{t.replicaHelp}</p>
+        <div className="row">
+          <button
+            className="button-primary"
+            data-testid="save-vocabulary"
+            onClick={() =>
+              void window.api.setSettings({ vocabulary }).then((next) => {
+                setSettings(next);
+                setVocabulary(next.vocabulary);
+                setVocabularySaved(true);
+              })
+            }
+          >
+            {t.vocabularySave}
+          </button>
+          {vocabularySaved && <span className="muted" data-testid="vocabulary-saved">{t.vocabularySavedNote}</span>}
+        </div>
+        <p className="muted">{t.vocabularyHelp}</p>
+        <p className="muted" data-testid="vocabulary-engine-note">
+          {vocabularyNote(settings.sttProvider, settings.vocabulary.split('\n').filter(Boolean))}
+        </p>
+      </section>
+
+      <fieldset className="field">
+        <legend>{t.lengthLabel}</legend>
+        {ANSWER_LENGTHS.map((length) => (
+          <label className="radio" key={length}>
+            <input type="radio" name="length" data-testid={`length-${length}`} checked={settings.interview.length === length} onChange={() => patchInterview({ length })} />
+            <span>{t.lengths[length]}</span>
+          </label>
+        ))}
+      </fieldset>
+
+      <section className="field">
+        <label htmlFor="interview-pause">{t.pauseLabel}</label>
+        <input
+          id="interview-pause"
+          type="number"
+          min={END_PAUSE_MIN_MS}
+          max={END_PAUSE_MAX_MS}
+          step={100}
+          data-testid="interview-pause"
+          value={pause}
+          onChange={(event) => setPause(event.target.value)}
+          onBlur={commitPause}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter') commitPause();
+          }}
+        />
+        <p className="muted">{t.pauseHelp(END_PAUSE_MIN_MS, END_PAUSE_MAX_MS)}</p>
       </section>
 
       <section className="field">
         <label className="radio">
-          <input type="checkbox" data-testid="auto-hint" checked={settings.autoHint} onChange={(event) => {
-              setSettings({ ...settings, autoHint: event.target.checked });
-              void window.api.setSettings({ autoHint: event.target.checked }).then(setSettings);
-            }} />
-          <span>{t.autoHintLabel}</span>
+          <input
+            type="checkbox"
+            data-testid="settings-screen"
+            checked={settings.withScreen}
+            onChange={(event) => {
+              setSettings({ ...settings, withScreen: event.target.checked });
+              void window.api.setSettings({ withScreen: event.target.checked }).then(setSettings);
+            }}
+          />
+          <span>{t.screenLabel}</span>
         </label>
-        <p className="warning" data-testid="auto-hint-warning">
-          {t.autoHintWarning}
-        </p>
+        <p className="muted">{t.screenHelp}</p>
       </section>
 
       <h2>{t.costSection}</h2>
       <CostPanel />
-
-      <h2 id="section-interview" data-testid="section-interview">{strings.settings.nav.interview}</h2>
-      <InterviewSection settings={settings} onSettings={setSettings} />
 
       <h2 id="section-speech" data-testid="section-speech">{t.speechSection}</h2>
 
@@ -504,42 +647,6 @@ export function SettingsApp() {
           )}
         </section>
       )}
-
-      <section className="field">
-        <label htmlFor="vocabulary">{t.vocabularyLabel(profileTitle(settings.profiles.find((p) => p.id === settings.activeProfileId)))}</label>
-        <textarea
-          id="vocabulary"
-          data-testid="vocabulary"
-          rows={4}
-          value={vocabulary}
-          placeholder={t.vocabularyPlaceholder}
-          spellCheck={false}
-          onChange={(event) => {
-            setVocabulary(event.target.value);
-            setVocabularySaved(false);
-          }}
-        />
-        <div className="row">
-          <button
-            className="button-primary"
-            data-testid="save-vocabulary"
-            onClick={() =>
-              void window.api.setSettings({ vocabulary }).then((next) => {
-                setSettings(next);
-                setVocabulary(next.vocabulary);
-                setVocabularySaved(true);
-              })
-            }
-          >
-            {t.vocabularySave}
-          </button>
-          {vocabularySaved && <span className="muted" data-testid="vocabulary-saved">{t.vocabularySavedNote}</span>}
-        </div>
-        <p className="muted">{t.vocabularyHelp}</p>
-        <p className="muted" data-testid="vocabulary-engine-note">
-          {vocabularyNote(settings.sttProvider, settings.vocabulary.split('\n').filter(Boolean))}
-        </p>
-      </section>
 
       <fieldset className="field" data-testid="stt-language">
         <legend>{t.sttLanguageLabel}</legend>

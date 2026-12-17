@@ -2,7 +2,6 @@ import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('electron', () => ({ ipcMain: { handle: () => undefined } }));
 
-import { emptyCandidate, INTERVIEW_SYSTEM_PROMPT, MAX_CONTEXT_LENGTH, MAX_FIELD_LENGTH } from '../shared/interview';
 import type { SecretsService } from './secrets';
 import type { Settings, SettingsService } from './settings';
 import { applyPatch, publicSettings, type SttKeys } from './ipc-handlers';
@@ -27,80 +26,94 @@ function memorySettings(initial: Record<string, unknown> = {}): SettingsService 
 
 const secrets = { isDamaged: () => false, hasApiKey: () => false, encryptionAvailable: () => true } as unknown as SecretsService;
 const sttKeys: SttKeys = { for: () => secrets };
-const lessonFile = { systemPrompt: 'Промпт урока', profiles: [{ id: 'default', name: 'Общий', prompt: 'x', length: 'long', format: 'steps' }, { id: 'p1', name: 'Физика', prompt: 'Физика', length: 'short', format: 'auto' }], activeProfileId: 'p1' };
+const router = { view: () => ({ source: 'anthropic' as const, ready: false, model: 'claude-haiku-5-5', modelLabel: 'Haiku 5.5' }), chatgptView: () => ({ state: 'signed-out' as const }) };
 
-describe('настройки режима собеседования', () => {
-  it('publicSettings: режим, настройки собеседования и встроенный промпт суфлёра', () => {
-    const pub = publicSettings(memorySettings(), secrets, sttKeys, '/tmp');
-    expect(pub.mode).toBe('lesson');
-    expect(pub.interview).toMatchObject({ autoAnswer: false, withScreen: false, endPauseMs: 900, interviewerSource: 'student', useNotes: true, length: 'normal' });
-    expect(pub.defaultInterviewPrompt).toBe(INTERVIEW_SYSTEM_PROMPT);
+describe('настройки ответа сеанса', () => {
+  it('publicSettings: режимов, предметов, автоподсказки и числа реплик нет; «Как отвечать», словарь и снимок есть', () => {
+    const pub = publicSettings(memorySettings({ mode: 'interview', autoHint: true, answerInstructions: 'Коротко', vocabulary: ['моль', 'дробь'] }), secrets, sttKeys, '/tmp', router);
+    for (const gone of ['mode', 'autoHint', 'replicaCount', 'defaultInterviewPrompt', 'profiles', 'activeProfileId', 'systemPrompt', 'defaultSystemPrompt']) expect(pub).not.toHaveProperty(gone);
+    expect(pub.interview).toEqual({ endPauseMs: 900, length: 'normal' });
+    expect(pub).toMatchObject({ withScreen: false, answerInstructions: 'Коротко', vocabulary: 'моль\nдробь' });
   });
 
-  it('mode — только из списка', () => {
+  it('mode, autoHint и поля предметов из окна не принимаются', () => {
     const settings = memorySettings();
-    applyPatch(settings, { mode: 'interview' });
-    expect(settings.get().mode).toBe('interview');
-    applyPatch(settings, { mode: 'exam' as never });
-    expect(settings.get().mode).toBe('interview');
-    applyPatch(settings, { mode: 'lesson' });
-    expect(settings.get().mode).toBe('lesson');
+    applyPatch(settings, { mode: 'interview', autoHint: true, profiles: [], activeProfileId: 'p1', systemPrompt: 'x', addProfile: 'Химия' } as never);
+    for (const gone of ['mode', 'autoHint', 'profiles', 'activeProfileId', 'systemPrompt']) expect(settings.raw).not.toHaveProperty(gone);
   });
 
-  it('interview сливается с текущими: присланное меняется, остальное остаётся', () => {
+  it('interview сливается с текущими: присланное меняется, остальное остаётся; лишние поля отбрасываются', () => {
     const settings = memorySettings();
-    applyPatch(settings, { interview: { autoAnswer: true, context: 'DERUFA' } });
     applyPatch(settings, { interview: { length: 'long' } });
-    expect(settings.get().interview).toMatchObject({ autoAnswer: true, context: 'DERUFA', length: 'long', withScreen: false });
+    applyPatch(settings, { interview: { endPauseMs: 1500, context: 'x', candidate: {} } as never });
+    expect(settings.raw.interview).toEqual({ length: 'long', endPauseMs: 1500 });
   });
 
-  it('candidate заменяется целиком', () => {
+  it('пауза зажимается, мусор не проходит', () => {
     const settings = memorySettings();
-    applyPatch(settings, { interview: { candidate: { ...emptyCandidate(), name: 'Иван', skills: 'SQL', experience: [{ company: 'DERUFA', role: '', period: '', duties: '', results: '' }] } } });
-    applyPatch(settings, { interview: { candidate: { ...emptyCandidate(), name: 'Пётр' } } });
-    expect(settings.get().interview.candidate).toEqual({ ...emptyCandidate(), name: 'Пётр' });
-  });
-
-  it('пустой промпт и равный встроенному — ключ удаляется', () => {
-    const settings = memorySettings();
-    applyPatch(settings, { interview: { systemPrompt: 'Мой суфлёр' } });
-    expect(settings.get().interview.systemPrompt).toBe('Мой суфлёр');
-    applyPatch(settings, { interview: { systemPrompt: '' } });
-    expect(settings.get().interview.systemPrompt).toBeUndefined();
-    applyPatch(settings, { interview: { systemPrompt: 'Мой суфлёр' } });
-    applyPatch(settings, { interview: { systemPrompt: INTERVIEW_SYSTEM_PROMPT } });
-    expect(settings.get().interview.systemPrompt).toBeUndefined();
-    expect('systemPrompt' in (settings.raw.interview as object)).toBe(false);
-  });
-
-  it('строки обрезаются, пауза зажимается, мусор не проходит', () => {
-    const settings = memorySettings();
-    applyPatch(settings, { interview: { endPauseMs: 50, context: 'я'.repeat(9000), candidate: { ...emptyCandidate(), name: 'я'.repeat(9000) } } });
+    applyPatch(settings, { interview: { endPauseMs: 50 } });
     expect(settings.get().interview.endPauseMs).toBe(500);
-    expect(settings.get().interview.context).toHaveLength(MAX_CONTEXT_LENGTH);
-    expect(settings.get().interview.candidate.name).toHaveLength(MAX_FIELD_LENGTH);
     applyPatch(settings, { interview: { endPauseMs: 99_999 } });
     expect(settings.get().interview.endPauseMs).toBe(3000);
     applyPatch(settings, { interview: 'мусор' as never });
-    applyPatch(settings, { interview: { autoAnswer: 'да' as never, interviewerSource: 'zoom' as never } });
-    expect(settings.get().interview).toMatchObject({ endPauseMs: 3000, autoAnswer: false, interviewerSource: 'student' });
+    expect(settings.get().interview.endPauseMs).toBe(3000);
   });
 
-  it('undefined в патче не стирает поле', () => {
+  it('снимок к ответу — переключатель верхнего уровня, только булево', () => {
     const settings = memorySettings();
-    applyPatch(settings, { interview: { context: 'DERUFA', candidate: { ...emptyCandidate(), name: 'Иван' } } });
-    applyPatch(settings, { interview: { context: undefined, candidate: undefined } });
-    expect(settings.get().interview).toMatchObject({ context: 'DERUFA', candidate: { name: 'Иван' } });
+    applyPatch(settings, { withScreen: true });
+    expect(settings.get().withScreen).toBe(true);
+    applyPatch(settings, { withScreen: 'нет' as never });
+    expect(settings.get().withScreen).toBe(true);
+    applyPatch(settings, { withScreen: false });
+    expect(settings.get().withScreen).toBe(false);
   });
 
-  it('профили предмета и промпт урока не меняются', () => {
-    const settings = memorySettings(lessonFile);
-    const before = settings.get();
-    applyPatch(settings, { mode: 'interview', interview: { systemPrompt: 'Суфлёр', length: 'short', candidate: { ...emptyCandidate(), name: 'Иван' } } });
-    const after = settings.get();
-    expect(after.profiles).toEqual(before.profiles);
-    expect(after.systemPrompt).toBe('Промпт урока');
-    expect(after.activeProfileId).toBe('p1');
-    expect(publicSettings(settings, secrets, sttKeys, '/tmp').systemPrompt).toBe('Физика');
+  it('«Как отвечать»: до 4000 знаков; пустое стирает', () => {
+    const settings = memorySettings();
+    applyPatch(settings, { answerInstructions: 'а'.repeat(5000) });
+    expect(settings.get().answerInstructions).toHaveLength(4000);
+    applyPatch(settings, { answerInstructions: '  ' });
+    expect(settings.raw).not.toHaveProperty('answerInstructions');
+    expect(settings.get().answerInstructions).toBe('');
+  });
+
+  it('перенесённый из предметов текст длиннее 4000 не обрезается при сохранении: его можно только сократить', () => {
+    const settings = memorySettings({ answerInstructions: 'б'.repeat(6000) });
+    applyPatch(settings, { answerInstructions: 'б'.repeat(5500) });
+    expect(settings.get().answerInstructions).toHaveLength(5500);
+    applyPatch(settings, { answerInstructions: 'б'.repeat(7000) });
+    expect(settings.get().answerInstructions).toHaveLength(5500);
+  });
+
+  it('словарь — один на всё, через parseVocabulary: повторы и пустое уходят', () => {
+    const settings = memorySettings();
+    applyPatch(settings, { vocabulary: 'моль, Моль\nдробь;;' });
+    expect(settings.get().vocabulary).toEqual(['моль', 'дробь']);
+    applyPatch(settings, { vocabulary: '' });
+    expect(settings.raw).not.toHaveProperty('vocabulary');
+  });
+});
+
+describe('источник ответов в настройках', () => {
+  it('answerSource — только из трёх; openaiModel — похожий на идентификатор, null сбрасывает', () => {
+    const settings = memorySettings();
+    applyPatch(settings, { answerSource: 'openai' });
+    expect(settings.get().answerSource).toBe('openai');
+    applyPatch(settings, { answerSource: 'claude-subscription' as never });
+    expect(settings.get().answerSource).toBe('openai');
+    applyPatch(settings, { openaiModel: 'gpt-4o' });
+    expect(settings.get().openaiModel).toBe('gpt-4o');
+    applyPatch(settings, { openaiModel: 'gpt 4o; drop' });
+    expect(settings.get().openaiModel).toBe('gpt-4o');
+    applyPatch(settings, { openaiModel: null });
+    expect(settings.raw).not.toHaveProperty('openaiModel');
+  });
+
+  it('publicSettings: вид источника, вход ChatGPT и факт ключа OpenAI — без значений ключей', () => {
+    const pub = publicSettings(memorySettings({ openaiModel: 'gpt-4o' }), secrets, sttKeys, '/tmp', router);
+    expect(pub.answer).toEqual({ source: 'anthropic', ready: false, model: 'claude-haiku-5-5', modelLabel: 'Haiku 5.5' });
+    expect(pub.chatgpt).toEqual({ state: 'signed-out' });
+    expect(pub).toMatchObject({ hasOpenAiKey: false, openaiModel: 'gpt-4o' });
   });
 });

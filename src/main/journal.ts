@@ -32,7 +32,11 @@ export function sanitizeLogText(text: string, home: string): string {
     .replace(/(authorization["']?\s*[:=]\s*["']?)(?:(?:token|bearer|basic)\s+)?[^\s"',;}]+/gi, '$1***')
     .replace(/(x-api-key["']?\s*[:=]\s*["']?)[^\s"',;}]+/gi, '$1***')
     .replace(/\b(token|bearer|basic)\s+(?!\*\*\*)[A-Za-z0-9._~+/=-]{6,}/gi, '$1 ***')
-    .replace(/([?&](?:key|token|api_key|apikey|access_token)=)[^&\s"']+/gi, '$1***')
+    // JWT (ID- и access-токены ChatGPT): сегменты бывают короче 40 знаков, поэтому ловим по форме.
+    .replace(/\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]*)?/g, '***')
+    // OAuth в адресе и в теле формы: код, verifier, state, nonce, токены.
+    .replace(/((?:^|[?&\s])(?:key|token|api_key|apikey|access_token|refresh_token|id_token|id_token_hint|code|code_verifier|code_challenge|state|nonce)=)[^&\s"']+/gi, '$1***')
+    .replace(/("(?:access_token|refresh_token|id_token|code|code_verifier)"\s*:\s*")[^"]*/gi, '$1***')
     .replace(/\b[0-9a-fA-F]{32,}\b/g, '***')
     .replace(/[A-Za-z0-9_-]{40,}/g, '***');
   out = out.trim();

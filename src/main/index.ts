@@ -1,8 +1,10 @@
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { homedir, release } from 'node:os';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { app, BrowserWindow, clipboard, desktopCapturer, dialog, globalShortcut, Menu, safeStorage, screen, systemPreferences, utilityProcess } from 'electron';
+import { app, BrowserWindow, clipboard, desktopCapturer, dialog, globalShortcut, Menu, safeStorage, screen, shell, systemPreferences, utilityProcess } from 'electron';
 import { HOTKEY_IDS, type HotkeyId } from '../shared/hotkeys';
 import { createExportService, createLessonLog } from './export-service';
 import { setLanguage, strings } from '../renderer/strings';
@@ -11,7 +13,6 @@ import { buildErrorReport, reportFileName } from './error-report';
 import { createJournal, describeError, formatConsoleArgs, installJournal, journal, type Journal } from './journal';
 import { sttDegraded } from '../shared/stt';
 import { FRAME_SAMPLES, SAMPLE_RATE } from '../shared/audio';
-import { composeSystemPrompt, maxTokensFor } from '../shared/llm';
 import type { SttEvent } from '../shared/stt';
 import { NOTES_EXTENSIONS } from '../shared/notes';
 import { createAudioService, type AudioDeps, type VoiceEvent } from './audio/audio-service';
@@ -20,18 +21,23 @@ import { loadNativeSystemAudio } from './audio/native-system-audio';
 import { createLevelGate } from './audio/pcm';
 import { createVad } from './audio/vad';
 import { createAnthropicProvider, resolveApiBase } from './hints/anthropic-provider';
-import { createHintService, type HintDeps } from './hints/hint-service';
-import { createDialogueManager, sourceSpeakerResolver } from './interview/dialogue-manager';
+import { createOpenAiProvider as createOpenAiAnswers, listModels as listOpenAiModels } from './hints/openai-provider';
+import { createAnswerRouter } from './answer-router';
+import { createChatgptAuth } from './chatgpt/auth';
+import { createExternalOpener, resolveAuthBase } from './chatgpt/external';
+import { OPENAI_API_RESOURCE } from './chatgpt/pkce';
+import { createChatgptTokenStore } from './chatgpt/store';
+import { createDialogueManager, INTERVIEWER_SOURCE, sourceSpeakerResolver } from './interview/dialogue-manager';
 import { createInterviewService } from './interview/interview-service';
 import { HotkeyService, INERT_SHORTCUTS } from './hotkey-service';
 import { captureDisplay, requestScreenPermissionOnce, screenPermission } from './invisibility/capture';
 import { createCheckService, type CheckDeps } from './invisibility/check-service';
-import { activeProfile, registerIpcHandlers, toggleListening } from './ipc-handlers';
+import { registerIpcHandlers, toggleListening } from './ipc-handlers';
 import { createNotesService } from './notes/notes-service';
+import { placeProfileNote } from './notes/profile-note';
 import { createScreenService, type ScreenDeps } from './screen-service';
 import { createProviderSecrets, createSecrets } from './secrets';
 import { lockDownSession } from './security';
-import { createAutoHint } from './session/auto-hint';
 import { createCostMeter } from './session/cost-meter';
 import { createSessionController, type SessionController } from './session/session-controller';
 import { createSettings } from './settings';
@@ -143,55 +149,9 @@ async function main(): Promise<void> {
   const meter = createCostMeter();
   // Весь урок целиком для экспорта: расшифровка в TranscriptStore держит только последние 30 минут.
   const lessonLog = createLessonLog();
-  // Один провайдер и один захват на оба режима: урок и собеседование различаются запросом, а не каналом к Claude.
-  const llmProvider = createAnthropicProvider({ baseUrl: resolveApiBase(process.env, app.isPackaged) });
+  // Ответ сеанса — единственный путь к модели (ADR 0011); провайдера выбирает роутер по источнику (ключ Anthropic, ключ OpenAI, подписка).
+  const anthropicProvider = createAnthropicProvider({ baseUrl: resolveApiBase(process.env, app.isPackaged) });
   const captureScreen = () => windows.keepingBounds(() => createScreenService(screenDeps).capturePrimary());
-  const hintDeps: HintDeps = {
-    provider: llmProvider,
-    getApiKey: () => secrets.getApiKey(),
-    capture: captureScreen,
-    warningSeen: () => settings.get().welcomeShown,
-    options: () => {
-      const s = settings.get();
-      const profile = activeProfile(s);
-      return { model: s.model, systemPrompt: composeSystemPrompt(profile), maxTokens: maxTokensFor(profile.length) };
-    },
-    context: () => ({
-      notesExcerpt: notes.excerpt(),
-      replicas: transcript.recent(settings.get().replicaCount).map(({ speaker, text }) => ({ speaker, text })),
-    }),
-    studentQuestion: () => transcript.lastStudentQuestion()?.text ?? null,
-    onUsage: (model, usage) => meter.addUsage(model, usage),
-    events: {
-      started: (hint) => {
-        // Автоподсказка ничего не показывает сама: скрытое окно остаётся скрытым, полоска не раскрывается.
-        if (hint.origin !== 'auto') {
-          windows.ensureVisible();
-          session?.answerStarted();
-          if (windows.isCompact()) windows.releaseFocusIfHeld();
-        }
-        lessonLog.syncHints(hints.history());
-        windows.send(IpcChannel.hintStarted, hint);
-      },
-      screen: (screen) => {
-        if (!screen.withScreen) journal.warn('screen', screen.screenSkipped);
-        lessonLog.syncHints(hints.history());
-        windows.send(IpcChannel.hintScreen, screen);
-      },
-      chunk: (chunk) => windows.send(IpcChannel.hintChunk, chunk),
-      done: (done) => {
-        lessonLog.syncHints(hints.history());
-        windows.send(IpcChannel.hintDone, done);
-      },
-      error: (failure) => {
-        // Только код: текст вопроса и ответа в журнал не идёт.
-        journal.warn('hints', failure.error.code);
-        lessonLog.syncHints(hints.history());
-        windows.send(IpcChannel.hintError, failure);
-      },
-    },
-  };
-  const hints = createHintService(hintDeps);
 
   const notes = createNotesService({
     settings,
@@ -199,6 +159,28 @@ async function main(): Promise<void> {
     onState: (state) => windows.send(IpcChannel.notesChanged, state),
   });
   notes.restore();
+  // Конспекты, которые программа создаёт сама: вставленный текст и перенесённый профиль кандидата.
+  const notesDir = join(app.getPath('userData'), 'notes');
+  try {
+    const placed = placeProfileNote({
+      dir: notesDir,
+      pending: () => {
+        const s = settings.get();
+        return { ...(s.profileNoteText === undefined ? {} : { text: s.profileNoteText }), open: s.profileNoteOpen === true };
+      },
+      clear: () => settings.update({ profileNoteText: undefined, profileNoteOpen: undefined }),
+      notes,
+      exists: existsSync,
+      write: (path, text) => {
+        mkdirSync(notesDir, { recursive: true });
+        writeFileSync(path, text, { flag: 'wx', mode: 0o600 });
+      },
+    });
+    if (placed === 'remembered') startupNotice ??= 'profile-note';
+  } catch (error) {
+    // Текст переноса остался в настройках: следующий запуск попробует снова.
+    journal.warn('notes', 'profile-note-failed', describeError(error).code);
+  }
   const notesPicker = {
     pick: () =>
       windows.aroundDialog(async () => {
@@ -230,6 +212,37 @@ async function main(): Promise<void> {
   const sttBase = resolveSttBase(process.env, app.isPackaged);
   const openAiBase = resolveOpenAiBase(process.env, app.isPackaged);
   const sttKeys = createProviderSecrets(safeStorage, app.getPath('userData'));
+  // Вход через подписку ChatGPT. Браузер — только через проверку адреса; тестовый шов подменяет browser.open.
+  const authBase = resolveAuthBase(process.env, app.isPackaged);
+  const browser = { open: (url: string): Promise<void> => shell.openExternal(url) };
+  const openExternal = createExternalOpener((url) => browser.open(url), authBase);
+  const chatgptAuth = createChatgptAuth({
+    authBase,
+    apiResource: OPENAI_API_RESOURCE,
+    store: createChatgptTokenStore(safeStorage, join(app.getPath('userData'), 'chatgpt-auth.enc')),
+    hostId: () => {
+      const saved = settings.get().chatgptHostId;
+      if (saved) return saved;
+      const id = `urn:uuid:${randomUUID()}`;
+      settings.update({ chatgptHostId: id });
+      return id;
+    },
+    openBrowser: openExternal,
+    now: () => Date.now(),
+    page: () => strings.chatgpt.browserDone,
+  });
+  // Ключ OpenAI один на распознавание и ответы: тот же openai-key.enc (R14.1).
+  const answerRouter = createAnswerRouter({
+    settings: () => settings.get(),
+    anthropic: anthropicProvider,
+    openai: createOpenAiAnswers({ baseUrl: openAiBase, plan: false }),
+    chatgpt: createOpenAiAnswers({ baseUrl: openAiBase, plan: true }),
+    secrets,
+    sttKeys,
+    auth: chatgptAuth,
+    listOpenAiModels: (cred, signal) => listOpenAiModels(openAiBase, cred, false, signal),
+    listChatgptModels: (cred, signal) => listOpenAiModels(openAiBase, cred, true, signal),
+  });
   // Движок и модели whisper.cpp лежат в папке данных; ставятся только с согласия пользователя.
   const whisperDir = join(app.getPath('userData'), 'whisper');
   const whisper = createWhisperInstaller({
@@ -286,7 +299,7 @@ async function main(): Promise<void> {
     },
     language: () => settings.get().sttLanguage,
     provider: sttProvider,
-    vocabulary: () => activeProfile(settings.get()).vocabulary ?? [],
+    vocabulary: () => settings.get().vocabulary,
   });
   const FRAMES_PER_SECOND = Math.round(SAMPLE_RATE / FRAME_SAMPLES);
   let speechFrames = 0;
@@ -332,47 +345,35 @@ async function main(): Promise<void> {
     audio.setReconnecting(next);
   });
   stt.onPartial((event) => windows.send(IpcChannel.sttPartial, event));
-  const autoHint = createAutoHint({
-    enabled: () => settings.get().autoHint,
-    sessionActive: () => session?.state().active ?? false,
-    now: () => Date.now(),
-    request: (question) => hints.requestAuto(question),
-  });
   // Часы с дробными мс в эпохе Date.now: VAD и распознавание ставят метки по Date.now, а разбор вопроса длится доли мс.
   const preciseNow = () => performance.timeOrigin + performance.now();
   const dialogue = createDialogueManager({
     now: preciseNow,
     endPauseMs: () => settings.get().interview.endPauseMs,
-    resolver: sourceSpeakerResolver(() => settings.get().interview.interviewerSource),
+    resolver: sourceSpeakerResolver(() => INTERVIEWER_SOURCE),
     setTimer: (fn, ms) => setTimeout(fn, ms),
     clearTimer: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
   });
   // В e2e буфер обмена в памяти шва: тест не должен затирать то, что скопировал пользователь.
   const clipboardSink = { write: (text: string) => (e2e ? undefined : clipboard.writeText(text)) };
-  // Отдельным объектом: тест подменяет «идёт прослушивание», не открывая настоящий звук.
-  const listeningGate = {
-    listening: () => {
-      const { teacher, student } = audio.state();
-      return teacher.status === 'listening' || student.status === 'listening';
-    },
-  };
   const interview = createInterviewService({
-    provider: llmProvider,
-    getApiKey: () => secrets.getApiKey(),
+    router: answerRouter,
     now: preciseNow,
     settings: () => {
       const s = settings.get();
-      return { mode: s.mode, interview: s.interview, model: s.model };
+      return { interview: s.interview, withScreen: s.withScreen, instructions: s.answerInstructions };
     },
     notesExcerpt: () => notes.excerpt(),
     warningSeen: () => settings.get().welcomeShown,
     capture: captureScreen,
-    listening: () => listeningGate.listening(),
     dialogue,
     onUsage: (model, usage) => meter.addUsage(model, usage),
     writeClipboard: (text) => clipboardSink.write(text),
     events: {
-      state: (state) => windows.send(IpcChannel.interviewState, state),
+      state: (state) => {
+        lessonLog.syncAnswer(state.answer);
+        windows.send(IpcChannel.interviewState, state);
+      },
       chunk: (chunk) => windows.send(IpcChannel.interviewChunk, chunk),
     },
   });
@@ -382,10 +383,8 @@ async function main(): Promise<void> {
     transcript.add(event);
     lessonLog.addFinal(event);
     windows.send(IpcChannel.sttFinal, event);
-    // В собеседовании фразу копит менеджер диалога, а автоподсказка урока молчит: иначе два запроса на одну фразу.
-    if (settings.get().mode === 'interview') dialogue.onFinal(event);
-    else autoHint.onFinal(event);
-    if (autoHint.limitReached()) session?.notify();
+    // Реплики копит менеджер диалога; сам он ничего не запрашивает — ответ только по нажатию.
+    dialogue.onFinal(event);
   };
   stt.onFinal(onFinal);
 
@@ -395,11 +394,9 @@ async function main(): Promise<void> {
     startListening: () => toggleListening(audio, settings, true),
     stopListening: () => toggleListening(audio, settings, false),
     clearLesson: () => {
-      hints.endSession();
       transcript.clear();
       lessonLog.clear();
       meter.reset();
-      autoHint.reset();
       interview.reset();
       // Копия в окне очищается этим событием, а не заранее: оно приходит раньше любого события нового сеанса,
       // а при отказе main (урок не сохранён) окно ничего не теряет.
@@ -414,7 +411,6 @@ async function main(): Promise<void> {
       windows.send(IpcChannel.sessionState, state);
       tray?.refresh();
     },
-    autoHintLimitReached: () => autoHint.limitReached(),
   });
   const sessionControl = session;
 
@@ -479,7 +475,7 @@ async function main(): Promise<void> {
   // Заполняется ниже, когда окно создано; обработчики вызываются позже.
   const applyHotkeysRef: { current: () => string[] } = { current: () => [] };
   registerIpcHandlers({
-    windows, check, hints, interview, settings, secrets, notes, notesPicker, audio, stt, sttKeys, whisper, gigaam: gigaamInstaller, transcript, session: sessionControl, meter,
+    windows, check, interview, answerRouter, chatgpt: chatgptAuth, openExternal, settings, secrets, notes, notesPicker, notesDir, audio, stt, sttKeys, whisper, gigaam: gigaamInstaller, transcript, session: sessionControl, meter,
     defaultExportDir: app.getPath('documents'),
     applyHotkeys: () => applyHotkeysRef.current(),
     exporter,
@@ -489,10 +485,8 @@ async function main(): Promise<void> {
     permission: (kind) => audioDeps.permission(kind),
     askMicrophone: () => audioDeps.askMicrophone(),
     clearLesson: () => {
-      hints.endSession();
       transcript.clear();
       meter.reset();
-      autoHint.reset();
       interview.reset();
     },
     onViewChanged: () => tray?.refresh(),
@@ -576,13 +570,7 @@ async function main(): Promise<void> {
     focusInput: () => windows.focusInput(),
     // Предупреждение о снимке не закрыто: показываем его без фокуса, поле и запрос не трогаем.
     askText: () => (settings.get().welcomeShown ? windows.sendHotkey('ask-text') : windows.ensureVisible()),
-    // Хоткей один на оба режима; идёт только один из запросов, второй вызов ничего не делает.
-    cancel: () => {
-      hints.cancelActive();
-      interview.cancel();
-    },
-    previous: () => windows.sendHotkey('previous'),
-    next: () => windows.sendHotkey('next'),
+    cancel: () => interview.cancel(),
     scrollUp: () => windows.sendHotkey('scroll-up'),
     scrollDown: () => windows.sendHotkey('scroll-down'),
     tabNotes: () => {
@@ -635,7 +623,7 @@ async function main(): Promise<void> {
   const startupCheck: Promise<CheckResult> = loadRun ? Promise.resolve({ status: 'unverified', reason: 'capture-failed', caveatSck: false }) : check.run();
 
   if (seamModule) {
-    const testSeam = seamModule.installTestSeam({ windows, check, checkDeps, startupCheck, registerHotkeys, trayItems: () => trayMenuItems(trayActions), trayMenu: () => tray?.items() ?? [], hotkeys: hotkeyBindings, exportPicker, hints, screenDeps, notes, notesPicker, audio, audioDeps, stt, transcript, session: sessionControl, meter, settings, injectFinal: onFinal, injectVoice: onVoice, interview, clipboardSink, listeningGate, closeAnswer, gigaamEngine, setGigaamSource: (source) => { gigaamSource = source; }, quitPrompt, reportPicker, journal: journalSink, lessonUnsaved: () => exporter.unsaved(), lessonCheck });
+    const testSeam = seamModule.installTestSeam({ windows, check, checkDeps, startupCheck, registerHotkeys, trayItems: () => trayMenuItems(trayActions), trayMenu: () => tray?.items() ?? [], hotkeys: hotkeyBindings, exportPicker, screenDeps, notes, notesPicker, audio, audioDeps, stt, transcript, session: sessionControl, meter, settings, injectFinal: onFinal, injectVoice: onVoice, interview, clipboardSink, closeAnswer, gigaamEngine, setGigaamSource: (source) => { gigaamSource = source; }, quitPrompt, reportPicker, journal: journalSink, lessonUnsaved: () => exporter.unsaved(), lessonCheck, browser, chatgptAuth });
     if (__LP_SEAM__ && loadRun) {
       const { runLoad } = await import('./load-run');
       const fail = (error: unknown) => {

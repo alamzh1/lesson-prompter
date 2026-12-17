@@ -1,8 +1,4 @@
-import { looksLikeQuestion } from '../../shared/question';
 import type { SttEvent } from '../../shared/stt';
-
-// Правило вопроса живёт в shared/question: им же пользуются автоподсказка и режим собеседования.
-export { looksLikeQuestion };
 
 export const TRANSCRIPT_WINDOW_MS = 30 * 60_000;
 // Предохранитель поверх окна: реплики в 30 минутах столько не наберётся, если сервер не сошёл с ума.
@@ -13,7 +9,6 @@ export interface TranscriptStore {
   add(event: SttEvent): void;
   recent(n: number): SttEvent[];
   all(): SttEvent[];
-  lastStudentQuestion(): SttEvent | null;
   clear(): void;
 }
 
@@ -46,14 +41,6 @@ export function createTranscriptStore(deps: { now?(): number } = {}): Transcript
     all() {
       prune();
       return entries.map((e) => ({ ...e }));
-    },
-    lastStudentQuestion() {
-      prune();
-      for (let i = entries.length - 1; i >= 0; i--) {
-        const entry = entries[i]!;
-        if (entry.speaker === 'student' && looksLikeQuestion(entry.text)) return { ...entry };
-      }
-      return null;
     },
     clear() {
       entries = [];

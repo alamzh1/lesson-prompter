@@ -2,6 +2,8 @@ import { useEffect, useState } from 'react';
 import { WIZARD_STEPS } from '../shared/appearance';
 import type { CheckResult, PermissionsInfo } from '../shared/ipc';
 import { sttIsLocal } from '../shared/stt';
+import { ANSWER_SOURCES, type AnswerSource } from '../shared/answer-source';
+import { ChatgptSignIn } from './ChatgptSection';
 import { GigaamSetup } from './GigaamSetup';
 import { SoundTest } from './SoundTest';
 import { useAppStore } from './store';
@@ -9,18 +11,39 @@ import { reasonText, strings } from './strings';
 
 const isMac = navigator.userAgent.includes('Macintosh');
 
-function KeysStep() {
+/** Шаг 1: откуда брать ответы (ChatGPT первым) и движок речи. Ключи вписываются в настройках, вход ChatGPT — прямо здесь. */
+function SourceStep() {
   const settings = useAppStore((s) => s.settings);
+  const setSettings = useAppStore((s) => s.setSettings);
   const t = strings.wizard;
   if (!settings) return null;
   const local = sttIsLocal(settings.sttProvider);
   const speechKey = settings.sttProvider === 'openai' ? settings.hasSttKeys.openai : settings.hasSttKeys.deepgram;
+  const pick = (source: AnswerSource) => {
+    setSettings({ ...settings, answer: { ...settings.answer, source } });
+    void window.api.setSettings({ answerSource: source }).then(setSettings);
+  };
+  const source = settings.answer.source;
   return (
     <>
-      <p>{t.keysIntro}</p>
-      <p className="key-state" data-testid="wizard-key-anthropic">
-        {t.keyAnthropic}: {settings.hasApiKey ? t.keyOk : t.keyNo}
-      </p>
+      <p>{t.sourceIntro}</p>
+      <fieldset className="field" data-testid="wizard-sources">
+        {ANSWER_SOURCES.map((option) => (
+          <label className="radio" key={option}>
+            <input type="radio" name="wizard-source" data-testid={`wizard-source-${option}`} checked={source === option} onChange={() => pick(option)} />
+            <span>{strings.settings.sources[option]}</span>
+            <span className="muted">{strings.settings.sourceNotes[option]}</span>
+          </label>
+        ))}
+      </fieldset>
+      {source === 'chatgpt' && <ChatgptSignIn settings={settings} onSettings={setSettings} prefix="wizard-" />}
+      {source !== 'chatgpt' && (
+        <p className="key-state" data-testid="wizard-key-answer">
+          {t.sourceState}: {settings.answer.ready ? t.keyOk : t.keyNo}
+        </p>
+      )}
+      <p className="muted">{strings.settings.claudeNote}</p>
+      <p>{t.speechIntro}</p>
       <p className="key-state" data-testid="wizard-key-speech">
         {t.keySpeech}: {local ? t.keySpeechLocal : speechKey ? t.keyOk : t.keyNo}
       </p>
@@ -123,7 +146,7 @@ export function Wizard({ onClose }: { onClose(): void }) {
         </span>
       </div>
       <div data-testid={`wizard-step-${step}`} className="wizard-body">
-        {step === 0 && <KeysStep />}
+        {step === 0 && <SourceStep />}
         {step === 1 && <PermissionsStep />}
         {step === 2 && (
           <>
@@ -132,6 +155,11 @@ export function Wizard({ onClose }: { onClose(): void }) {
           </>
         )}
         {step === 3 && <CheckStep />}
+        {last && (
+          <p className="key-state" data-testid="wizard-final">
+            {t.finalHint}
+          </p>
+        )}
       </div>
       {/* Загрузка идёт и после «Далее»: её ход и ошибка видны на любом шаге. */}
       {step !== 0 && settings?.sttProvider === 'gigaam' && <GigaamSetup background />}

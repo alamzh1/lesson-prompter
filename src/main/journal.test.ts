@@ -44,6 +44,25 @@ describe('очистка строки журнала', () => {
     }
   });
 
+  it('вход ChatGPT: JWT, коды и verifier OAuth в адресе и в форме не проходят', () => {
+    // Подставные значения той же формы, что у настоящих: короткие сегменты JWT меньше 40 знаков тоже ловятся.
+    const jwt = 'eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1In0.c2lnbmF0dXJlLWZha2U';
+    const lines = [
+      `токен ${jwt}`,
+      'http://127.0.0.1:1455/auth/callback?code=ac_fakeCode123&state=st_fake456&client_id=oaiapp_fake',
+      'grant_type=authorization_code&code=ac_fakeCode123&code_verifier=ver_fake789&redirect_uri=x',
+      'grant_type=refresh_token&refresh_token=rt_fake000&client_id=oaiapp_fake',
+      'token=rt_fake000&token_type_hint=refresh_token',
+      'authorize?id_token_hint=idt_fake111&nonce=nonce_fake222&code_challenge=ch_fake333',
+      '{"access_token":"at_fake444","id_token":"idt_fake555"}',
+    ];
+    for (const line of lines) {
+      const out = sanitizeLogText(line, HOME);
+      expect(out, line).not.toMatch(/eyJ|fakeCode|st_fake|ver_fake|rt_fake|idt_fake|nonce_fake|ch_fake|at_fake/);
+    }
+    expect(sanitizeLogText('chatgpt token-http-400', HOME)).toBe('chatgpt token-http-400');
+  });
+
   it('ключ в адресе: ?key=, &token=', () => {
     const out = sanitizeLogText('GET https://api.example.com/v1/listen?model=nova&token=abc123secret&key=def456', HOME);
     expect(out).not.toContain('abc123secret');

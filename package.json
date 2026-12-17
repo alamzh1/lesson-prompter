@@ -4,6 +4,7 @@
   "version": "0.1.0",
   "description": "Окно с ИИ-подсказками для преподавателя онлайн-уроков, не попадающее в демонстрацию экрана",
   "private": true,
+  "license": "MIT",
   "author": "Lesson Prompter",
   "type": "module",
   "main": "out/main/index.js",

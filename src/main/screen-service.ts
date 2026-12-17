@@ -1,5 +1,18 @@
 import type { NativeImage } from 'electron';
-import { ScreenError, type CapturedScreen } from './hints/hint-service';
+import type { ScreenSkipReason } from '../shared/ipc';
+
+export interface CapturedScreen {
+  jpegBase64: string;
+  width: number;
+  height: number;
+}
+
+export class ScreenError extends Error {
+  constructor(readonly code: ScreenSkipReason) {
+    super(code);
+    this.name = 'ScreenError';
+  }
+}
 
 export const SCREEN_MAX_WIDTH = 1600;
 export const SCREEN_JPEG_QUALITY = 70;

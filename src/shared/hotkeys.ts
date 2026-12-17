@@ -5,8 +5,6 @@ export const HOTKEYS = {
   focusInput: 'CommandOrControl+Shift+K',
   askText: 'CommandOrControl+Shift+Enter',
   cancel: 'CommandOrControl+Shift+Backspace',
-  previous: 'CommandOrControl+Shift+Left',
-  next: 'CommandOrControl+Shift+Right',
   scrollUp: 'CommandOrControl+Shift+Up',
   scrollDown: 'CommandOrControl+Shift+Down',
   tabNotes: 'CommandOrControl+Shift+1',
@@ -21,7 +19,7 @@ export const HOTKEYS = {
 export type HotkeyId = keyof typeof HOTKEYS;
 export const HOTKEY_IDS = Object.keys(HOTKEYS) as HotkeyId[];
 /** Стрелки с Cmd+Shift перехватывают выделение текста во всех программах: их можно отключить разом. */
-export const ARROW_HOTKEYS: readonly HotkeyId[] = ['previous', 'next', 'scrollUp', 'scrollDown'];
+export const ARROW_HOTKEYS: readonly HotkeyId[] = ['scrollUp', 'scrollDown'];
 
 const MODIFIERS: Record<string, string> = {
   commandorcontrol: 'CommandOrControl',

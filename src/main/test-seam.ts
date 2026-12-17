@@ -5,12 +5,11 @@ import { FRAME_SAMPLES, SAMPLE_RATE, type AudioSource } from '../shared/audio';
 import type { AudioDeps, AudioService } from './audio/audio-service';
 import { readWav } from './audio/pcm';
 import { CHECK_CONTROL_COLOR, CHECK_FILL_COLOR } from '../shared/check-colors';
-import type { CheckResult, HintRecord, InterviewState, NotesState } from '../shared/ipc';
+import type { CheckResult, InterviewState, NotesState } from '../shared/ipc';
 import type { CostState, SessionState } from '../shared/session';
 import type { GigaamSource } from '../shared/gigaam';
 import type { SttEvent, SttState } from '../shared/stt';
 import type { GigaamEngine } from './stt/gigaam-engine';
-import type { HintService } from './hints/hint-service';
 import type { InterviewService } from './interview/interview-service';
 import type { VoiceEvent } from './audio/audio-service';
 import type { SttService } from './stt/stt-service';
@@ -26,6 +25,8 @@ import type { SettingsService } from './settings';
 import type { TrayItem } from './tray';
 import type { WindowManager } from './window-manager';
 import type { Journal } from './journal';
+import type { ChatgptAuth } from './chatgpt/auth';
+import type { ChatgptAuthView } from '../shared/answer-source';
 
 type LessonChoice = 'save' | 'discard' | 'cancel';
 
@@ -75,9 +76,8 @@ export interface TestSeam {
   hotkeyNames(): string[];
   /** Снимок: настоящий конвейер уменьшения и JPEG на подставном экране, отказ в разрешении или сбой. По умолчанию denied: тест сам настоящий экран не снимет. */
   setScreenMode(mode: ScreenMode): void;
-  /** Сколько раз подставной режим просил кадр: автоподсказка и запрос без ключа не должны просить. */
+  /** Сколько раз подставной режим просил кадр: ответ без «Снимка к ответу» и запрос без ключа не должны просить. */
   screenCaptureCount(): number;
-  hintHistory(): HintRecord[];
   isSettingsOpen(): boolean;
   /** Что «выберет» пользователь в следующем диалоге открытия. null — отмена. Настоящий диалог не появляется. */
   setNotesPick(path: string | null): void;
@@ -101,21 +101,18 @@ export interface TestSeam {
   setAudioVad(mode: 'pass' | 'real' | 'burst'): void;
   sttState(): SttState;
   transcript(): SttEvent[];
-  lastStudentQuestion(): SttEvent | null;
   /** Столько секунд тишины разом в буфер расшифровки: переполнение без минутного ожидания. */
   sttPushSilence(source: AudioSource, seconds: number): void;
   sessionState(): SessionState;
   /** Настройка bounds: то, что останется после падения. */
   savedBounds(): PixelRect | undefined;
-  /** Финальная реплика тем же путём, что от распознавания: расшифровка, интерфейс, автоподсказка. */
+  /** Финальная реплика тем же путём, что от распознавания: расшифровка, интерфейс, менеджер диалога. */
   injectFinal(event: SttEvent): void;
   /** Переход речь↔тишина тем же путём, что от детектора речи: в менеджер диалога. */
   injectVoice(source: AudioSource, speaking: boolean): void;
   interviewState(): InterviewState;
   /** Что «скопировано» в буфер обмена. Настоящий буфер в тестах не трогается. null — ничего. */
   clipboardText(): string | null;
-  /** Подменяет «идёт прослушивание» для автоответа: без настоящего звука. null — как на самом деле. */
-  setInterviewListening(on: boolean | null): void;
   cost(): CostState;
   escapeRegistered(): boolean;
   /** То же действие, что выполняет настоящее нажатие глобального Esc. */
@@ -145,6 +142,11 @@ export interface TestSeam {
   lessonUnsaved(): boolean;
   /** Окно получит устаревший ответ «урок сохранён»: так воспроизводится гонка между проверкой и стартом сеанса. */
   setStaleLessonCheck(on: boolean): void;
+  /** Вместо системного браузера: адреса, которые main открыл бы (после проверки адреса). Настоящий браузер в тестах не открывается. */
+  setBrowserSink(cb: ((url: string) => void) | null): void;
+  lastBrowserUrl(): string | null;
+  browserUrls(): string[];
+  chatgptView(): ChatgptAuthView;
 }
 
 export interface CaptureSnapshot {
@@ -196,7 +198,6 @@ export function installTestSeam(ctx: {
   trayItems(): TrayItem[];
   trayMenu(): TrayItemView[];
   hotkeys: Record<string, () => void>;
-  hints: HintService;
   screenDeps: ScreenDeps;
   notes: NotesService;
   notesPicker: { pick(): Promise<string | null> };
@@ -212,7 +213,6 @@ export function installTestSeam(ctx: {
   injectVoice(event: VoiceEvent): void;
   interview: InterviewService;
   clipboardSink: { write(text: string): void };
-  listeningGate: { listening(): boolean };
   closeAnswer(): void;
   gigaamEngine: GigaamEngine;
   setGigaamSource(source: GigaamSource): void;
@@ -221,8 +221,10 @@ export function installTestSeam(ctx: {
   journal: Journal;
   lessonUnsaved(): boolean;
   lessonCheck: { unsaved(): boolean };
+  browser: { open(url: string): Promise<void> };
+  chatgptAuth: ChatgptAuth;
 }): TestSeam {
-  const { exportPicker, session, meter, settings, injectFinal, closeAnswer, windows, check, checkDeps, startupCheck, registerHotkeys, trayItems, hotkeys, hints, screenDeps, notes, notesPicker, audio, audioDeps, stt, transcript } = ctx;
+  const { exportPicker, session, meter, settings, injectFinal, closeAnswer, windows, check, checkDeps, startupCheck, registerHotkeys, trayItems, hotkeys, screenDeps, notes, notesPicker, audio, audioDeps, stt, transcript } = ctx;
   const realCreateVad = audioDeps.createVad;
   // Настоящие системные диалоги в тестах не появляются: выход — «Не сохранять», отчёт — отмена, пока тест не скажет иначе.
   let quitChoice: LessonChoice = 'discard';
@@ -237,7 +239,13 @@ export function installTestSeam(ctx: {
   ctx.clipboardSink.write = (text) => {
     clipboardText = text;
   };
-  const realListening = ctx.listeningGate.listening;
+  // Системный браузер в тестах не открывается никогда: адрес только запоминается.
+  const browserUrls: string[] = [];
+  let browserSink: ((url: string) => void) | null = null;
+  ctx.browser.open = async (url) => {
+    browserUrls.push(url);
+    browserSink?.(url);
+  };
   let settingsReads = 0;
   const readSettings = settings.get;
   settings.get = () => {
@@ -268,7 +276,7 @@ export function installTestSeam(ctx: {
   if (!app.commandLine.hasSwitch('use-fake-device-for-media-stream')) audioDeps.capture.listDevices = async () => [];
   const realScreen = { ...screenDeps };
   let screenCaptures = 0;
-  // Снимок теперь в каждом ручном запросе: без этой строки любой тест снимал бы настоящий экран.
+  // «Снимок к ответу» включает тест: без этой строки такой тест снимал бы настоящий экран.
   screenDeps.permission = () => 'denied';
   let lagTimer: ReturnType<typeof setInterval> | null = null;
   let lagMax = 0;
@@ -337,7 +345,6 @@ export function installTestSeam(ctx: {
       }
     },
     screenCaptureCount: () => screenCaptures,
-    hintHistory: () => hints.history(),
     isSettingsOpen: () => windows.isSettingsOpen(),
     setNotesPick: (path) => {
       notesPicker.pick = () => Promise.resolve(path);
@@ -385,7 +392,6 @@ export function installTestSeam(ctx: {
     },
     sttState: () => stt.state(),
     transcript: () => transcript.all(),
-    lastStudentQuestion: () => transcript.lastStudentQuestion(),
     sttPushSilence: (source, seconds) => {
       const frames = Math.ceil((seconds * SAMPLE_RATE) / FRAME_SAMPLES);
       for (let i = 0; i < frames; i++) stt.push(source, { pcm: new Int16Array(FRAME_SAMPLES), ts: Date.now() });
@@ -396,9 +402,6 @@ export function installTestSeam(ctx: {
     injectVoice: (source, speaking) => ctx.injectVoice({ source, speaking, ts: Date.now() }),
     interviewState: () => ctx.interview.state(),
     clipboardText: () => clipboardText,
-    setInterviewListening: (on) => {
-      ctx.listeningGate.listening = on === null ? realListening : () => on;
-    },
     cost: () => meter.state(),
     escapeRegistered: () => globalShortcut.isRegistered('Escape'),
     pressGlobalEscape: () => closeAnswer(),
@@ -441,6 +444,12 @@ export function installTestSeam(ctx: {
     setStaleLessonCheck: (on) => {
       ctx.lessonCheck.unsaved = on ? () => false : () => ctx.lessonUnsaved();
     },
+    setBrowserSink: (cb) => {
+      browserSink = cb;
+    },
+    lastBrowserUrl: () => browserUrls.at(-1) ?? null,
+    browserUrls: () => [...browserUrls],
+    chatgptView: () => ctx.chatgptAuth.view(),
   };
   (globalThis as { __lpTest?: TestSeam }).__lpTest = seam;
   return seam;
